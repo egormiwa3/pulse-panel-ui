@@ -1,0 +1,484 @@
+diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+index 773b66a6..d4940acf 100644
+--- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+@@ -29,6 +29,7 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
+ import { cn } from "../../lib/utils";
+ import { formatUpcomingTimestamp } from "../../timestampFormat";
+ import { Button } from "../ui/button";
++import { providerClients } from "../settings/providerDriverMeta";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import { UsageAccessDialog } from "../usage/UsageAccessDialog";
+ import { formatContextWindowCompactionMessage } from "./compaction.logic";
+@@ -38,6 +39,7 @@ import {
+   poolSources,
+   resolveThreadDetailsLimits,
+   resolveThreadHttpQuotas,
++  type ThreadDetailsLimits,
+ } from "./ThreadDetailsUsage.logic";
+ 
+ const PACE_LABEL: Record<LimitPace, string> = {
+@@ -56,13 +58,72 @@ export interface ThreadDetailsUsageInput {
+ 
+ export type UsageTone = "error" | "warning" | null;
+ 
+-function limitTone(left: number): UsageTone {
++function limitTone(left: number, pace: LimitPace | null = null): UsageTone {
+   if (left <= 10) return "error";
+-  if (left <= 20) return "warning";
++  if (left <= 22 || (pace === "ahead" && left <= 45)) return "warning";
+   return null;
+ }
+ 
+-/** The selected provider's limit windows. Each row reads as room left and opens the usage page. */
++const DAY_MS = 24 * 60 * 60 * 1_000;
++
++interface ProviderUsageCandidate {
++  readonly provider: ServerProvider;
++  readonly label: string;
++  readonly resolved: ThreadDetailsLimits | null;
++  readonly quotas: ReturnType<typeof resolveThreadHttpQuotas>;
++}
++
++function providerShortLabel(provider: ServerProvider, compact: boolean): string {
++  const custom = provider.displayName?.trim();
++  if (custom) return custom;
++  const base = providerClients.get(provider.driver)?.label ?? String(provider.driver);
++  if (base === "Claude Code") return "Claude";
++  if (compact && (base === "Antigravity" || base === "Google Antigravity")) return "AGY";
++  return base;
++}
++
++function collectResetItems(
++  resolved: ThreadDetailsLimits | null,
++  quotas: ReturnType<typeof resolveThreadHttpQuotas>,
++  now: number,
++): ReadonlyArray<{
++  readonly key: string;
++  readonly label: string;
++  readonly at: number;
++  readonly iso: string;
++}> {
++  const raw: Array<{
++    readonly key: string;
++    readonly label: string;
++    readonly at: number;
++    readonly iso: string;
++  }> = [];
++  if (resolved?.kind === "pool") {
++    for (const window of resolved.windows) {
++      const next = nextPoolReset(window, now);
++      const iso = next?.member.window.resetsAt;
++      if (next && iso && next.at > now) {
++        raw.push({ key: window.id, label: window.label, at: next.at, iso });
++      }
++    }
++  } else if (resolved?.kind === "instance" && limitsNotice(resolved.limits) === null) {
++    for (const window of resolved.limits.windows) {
++      const at = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
++      if (window.resetsAt && at > now) {
++        raw.push({ key: window.id, label: window.label, at, iso: window.resetsAt });
++      }
++    }
++  }
++  for (const quota of quotas) {
++    const at = quota.window.resetsAt ? Date.parse(quota.window.resetsAt) : Number.NaN;
++    if (quota.window.resetsAt && at > now) {
++      raw.push({ key: quota.key, label: quota.window.label, at, iso: quota.window.resetsAt });
++    }
++  }
++  return raw.slice(0, 2);
++}
++
++/** The selected provider's limit windows, with multi-provider pills and inline reset timers. */
+ export function ThreadDetailsUsage({
+   environmentId,
+   providerInstanceId,
+@@ -71,11 +132,54 @@ export function ThreadDetailsUsage({
+   sources,
+ }: Omit<ThreadDetailsUsageInput, "contextWindow"> & { readonly environmentId: EnvironmentId }) {
+   const gt = useGT();
++  const m = useMessages();
++  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
++  const clientShowUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
++  const [preferLeft, setPreferLeft] = useState(false);
++  const showUsed = preferLeft ? clientShowUsed : true;
+   const nowMinute = useNowMinute();
+   const now = Date.parse(`${nowMinute}:00Z`);
+-  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
+-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
+-  if (!resolved && quotas.length === 0) return null;
++
++  const rawCandidates = providers.flatMap((provider) => {
++    const candidateModel = provider.instanceId === providerInstanceId ? model : null;
++    const resolved = resolveThreadDetailsLimits(
++      provider.instanceId,
++      candidateModel,
++      providers,
++      sources,
++      now,
++    );
++    const quotas = resolveThreadHttpQuotas(provider.instanceId, sources);
++    if (!resolved && quotas.length === 0) return [];
++    return [{ provider, resolved, quotas }];
++  });
++
++  const compactPills = rawCandidates.length >= 3;
++  const candidates: ReadonlyArray<ProviderUsageCandidate> = rawCandidates.map((entry) => ({
++    ...entry,
++    label: providerShortLabel(entry.provider, compactPills),
++  }));
++
++  const [manualSelection, setManualSelection] = useState<{
++    readonly threadProviderId: ProviderInstanceId | null;
++    readonly chosenId: ProviderInstanceId;
++  } | null>(null);
++
++  if (candidates.length === 0) return null;
++
++  const manualMatch =
++    manualSelection !== null && manualSelection.threadProviderId === providerInstanceId
++      ? candidates.find((entry) => entry.provider.instanceId === manualSelection.chosenId)
++      : undefined;
++  const active =
++    manualMatch ??
++    candidates.find((entry) => entry.provider.instanceId === providerInstanceId) ??
++    candidates[0]!;
++
++  const activeInstanceId = active.provider.instanceId;
++  const { resolved, quotas } = active;
++  const showProviderHeader = candidates.length > 1 || activeInstanceId !== providerInstanceId;
++  const resets = collectResetItems(resolved, quotas, now);
+ 
+   return (
+     <ThreadDetailsSection
+@@ -84,24 +188,88 @@ export function ThreadDetailsUsage({
+       showHeading={false}
+       data-thread-details-compact-rows
+     >
+-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+-        {resolved?.kind === "pool" ? (
+-          resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
+-        ) : resolved?.limits.needsUsageAccess && providerInstanceId !== null ? (
+-          <UsageAccessRow
+-            environmentId={environmentId}
+-            instanceId={providerInstanceId}
+-            providers={providers}
+-          />
+-        ) : (
+-          resolved &&
+-          (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
+-            <InstanceRows limits={resolved.limits} now={now} />
+-          )
+-        )}
+-        {quotas.map(({ key, accountLabel, window }) => (
+-          <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
+-        ))}
++      <div className="flex flex-col gap-1">
++        {showProviderHeader ? (
++          <div className="flex flex-wrap items-center justify-between gap-1 px-2.5 pb-0.5">
++            <div className="flex flex-wrap items-center gap-1">
++              {candidates.map((candidate) => {
++                const isSelected = candidate.provider.instanceId === activeInstanceId;
++                return (
++                  <button
++                    key={candidate.provider.instanceId}
++                    type="button"
++                    onClick={() =>
++                      setManualSelection({
++                        threadProviderId: providerInstanceId,
++                        chosenId: candidate.provider.instanceId,
++                      })
++                    }
++                    className={cn(
++                      "rounded-full border px-2 py-0.5 text-2xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++                      isSelected
++                        ? "border-foreground bg-foreground text-background"
++                        : "border-border/70 bg-secondary/60 text-muted-foreground hover:text-foreground",
++                    )}
++                  >
++                    {candidate.label}
++                  </button>
++                );
++              })}
++            </div>
++            <button
++              type="button"
++              onClick={() => setPreferLeft((prev) => !prev)}
++              className="rounded px-1 py-0.5 text-2xs text-muted-foreground/80 transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++            >
++              {showUsed ? "%" : "←%"}
++            </button>
++          </div>
++        ) : null}
++
++        <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++          {resolved?.kind === "pool" ? (
++            resolved.windows.map((window) => (
++              <PoolRow key={window.id} window={window} now={now} showUsed={showUsed} />
++            ))
++          ) : resolved?.limits.needsUsageAccess ? (
++            <UsageAccessRow
++              environmentId={environmentId}
++              instanceId={activeInstanceId}
++              providers={providers}
++            />
++          ) : (
++            resolved &&
++            (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
++              <InstanceRows limits={resolved.limits} now={now} showUsed={showUsed} />
++            )
++          )}
++          {quotas.map(({ key, accountLabel, window }) => (
++            <LimitRow
++              key={key}
++              window={window}
++              now={now}
++              accountLabel={accountLabel}
++              showUsed={showUsed}
++            />
++          ))}
++        </div>
++
++        {resets.length > 0 ? (
++          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 px-2.5 pt-0.5 text-2xs text-muted-foreground tabular-nums">
++            {resets.map((item) => {
++              const delta = item.at - now;
++              const when =
++                delta <= DAY_MS
++                  ? formatDuration(delta, m)
++                  : formatUpcomingTimestamp(item.iso, timestampFormat, now, undefined, m);
++              return (
++                <span key={item.key} className="truncate">
++                  {`${item.label}: ${when}`}
++                </span>
++              );
++            })}
++          </div>
++        ) : null}
+       </div>
+     </ThreadDetailsSection>
+   );
+@@ -110,9 +278,11 @@ export function ThreadDetailsUsage({
+ function InstanceRows({
+   limits,
+   now,
++  showUsed,
+ }: {
+   readonly limits: ServerProviderUsageLimits;
+   readonly now: number;
++  readonly showUsed: boolean;
+ }) {
+   const gt = useGT();
+   const m = useMessages();
+@@ -130,7 +300,9 @@ function InstanceRows({
+       />
+     );
+   }
+-  return limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />);
++  return limits.windows.map((window) => (
++    <LimitRow key={window.id} window={window} now={now} showUsed={showUsed} />
++  ));
+ }
+ 
+ /** Limits that need T3 to read the agent's sign-in, which the user has not allowed yet. */
+@@ -247,12 +419,13 @@ function LimitRow({
+   window,
+   now,
+   accountLabel,
++  showUsed,
+ }: {
+   readonly window: ServerProviderUsageWindow;
+   readonly now: number;
+   readonly accountLabel?: string;
++  readonly showUsed: boolean;
+ }) {
+-  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
+   const gt = useGT();
+   const m = useMessages();
+   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+@@ -274,7 +447,7 @@ function LimitRow({
+     <UsageRow
+       label={window.label}
+       fill={displayed}
+-      tone={limitTone(left)}
++      tone={limitTone(left, pace)}
+       tick={timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)}
+       value={`${displayed}%`}
+       ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
+@@ -298,8 +471,15 @@ function LimitRow({
+   );
+ }
+ 
+-function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly now: number }) {
+-  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
++function PoolRow({
++  window,
++  now,
++  showUsed,
++}: {
++  readonly window: LimitPoolWindow;
++  readonly now: number;
++  readonly showUsed: boolean;
++}) {
+   const gt = useGT();
+   const m = useMessages();
+   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+@@ -330,7 +510,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+     <UsageRow
+       label={window.label}
+       fill={displayed}
+-      tone={limitTone(left)}
++      tone={limitTone(left, window.pace)}
+       tick={
+         window.paceRemainingPercent === null
+           ? null
+@@ -412,18 +592,18 @@ export function UsageRow({
+           {label}
+         </span>
+         {fill !== null ? (
+-          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
++          <span className="relative h-1 rounded-full bg-muted-foreground/25 dark:bg-muted-foreground/20">
+             {fill > 0 ? (
+               <span
+                 className={cn(
+-                  "absolute inset-y-0 left-0 rounded-full",
++                  "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
+                   tone === "error"
+                     ? "bg-error"
+                     : tone === "warning"
+                       ? "bg-warning"
+                       : muted
+-                        ? "bg-muted-foreground"
+-                        : "bg-foreground/80",
++                        ? "bg-foreground/75"
++                        : "bg-foreground/85",
+                 )}
+                 style={{ width: `max(${fill}%, 6px)` }}
+               />
+@@ -431,7 +611,7 @@ export function UsageRow({
+             {tick !== null ? (
+               <span
+                 aria-hidden
+-                className="absolute -top-[3px] h-[9px] w-px -translate-x-1/2 bg-foreground/75"
++                className="absolute -top-[3px] h-2.5 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
+                 style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
+               />
+             ) : null}
+diff --git a/apps/web/src/components/chat/threadDetailsItems.test.ts b/apps/web/src/components/chat/threadDetailsItems.test.ts
+index 9e067bfc..1f5e6860 100644
+--- a/apps/web/src/components/chat/threadDetailsItems.test.ts
++++ b/apps/web/src/components/chat/threadDetailsItems.test.ts
+@@ -15,22 +15,25 @@ describe("thread details items", () => {
+       items: { usage: false, repositories: false },
+       usage: false,
+       context: true,
++      machineLoad: true,
+       gitActions: true,
+     },
+     {
+       legacy: false,
+-      items: { usage: true, retired: false, gitActions: false },
++      items: { retired: false, gitActions: false },
+       usage: true,
+-      context: false,
++      context: true,
++      machineLoad: true,
+       gitActions: false,
+     },
+-  ])("resolves Usage and Context from overrides and the retired Labs flag: %o", (row) => {
++  ])("resolves Usage, Context and Machine load visible by default with overrides: %o", (row) => {
+     const visibility = resolveThreadDetailsVisibility({
+       threadDetailsItems: row.items,
+       threadDetailsUsageEnabled: row.legacy,
+     });
+     expect(visibility.usage).toBe(row.usage);
+     expect(visibility.context).toBe(row.context);
++    expect(visibility.machineLoad).toBe(row.machineLoad);
+     expect(visibility.servers).toBe(true);
+     expect(visibility.gitActions).toBe(row.gitActions);
+     expect(visibility.repositories).toBe(false);
+@@ -59,12 +62,12 @@ describe("thread details items", () => {
+     ).toEqual([
+       "relationships",
+       "tasks",
+-      "usage",
+-      "context",
+-      "machineLoad",
+       "environment",
+       "openIn",
+       "scripts",
++      "usage",
++      "context",
++      "machineLoad",
+       "branch",
+       "git",
+       "repositories",
+@@ -81,7 +84,7 @@ describe("thread details items", () => {
+       moveThreadDetailsBlock(
+         resolveThreadDetailsOrder({ threadDetailsOrder: moved }),
+         "usage",
+-        "tasks",
++        "scripts",
+       ),
+     ).toEqual([]);
+     expect(moveThreadDetailsBlock(order, "environment", "openIn").slice(0, 2)).toEqual([
+diff --git a/apps/web/src/components/chat/threadDetailsItems.ts b/apps/web/src/components/chat/threadDetailsItems.ts
+index 70a0db7a..c86d0b34 100644
+--- a/apps/web/src/components/chat/threadDetailsItems.ts
++++ b/apps/web/src/components/chat/threadDetailsItems.ts
+@@ -28,12 +28,12 @@ export const THREAD_DETAILS_ITEMS = [
+   },
+   { id: "sideChats", label: msg("Side chats"), defaultVisible: true },
+   { id: "tasks", label: msg("Agent tasks"), defaultVisible: false },
+-  { id: "usage", label: msg("Usage limits"), defaultVisible: false },
+-  { id: "context", label: msg("Context window"), defaultVisible: false },
++  { id: "usage", label: msg("Usage limits"), defaultVisible: true },
++  { id: "context", label: msg("Context window"), defaultVisible: true },
+   {
+     id: "machineLoad",
+     label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
+-    defaultVisible: false,
++    defaultVisible: true,
+   },
+ ] as const;
+ 
+@@ -46,9 +46,8 @@ type ThreadDetailsItemSettings = Pick<
+   "threadDetailsItems" | "threadDetailsUsageEnabled"
+ >;
+ 
+-// People who turned on the retired Labs toggle keep Usage and Context until they change them here.
++// Usage limits, context window, and machine load are visible by default in this custom frontend.
+ function defaultVisible(item: ThreadDetailsItem, settings: ThreadDetailsItemSettings) {
+-  if (item.id === "usage" || item.id === "context") return settings.threadDetailsUsageEnabled;
+   if (item.id === "repositories") return settings.threadDetailsItems.gitActions ?? true;
+   return item.defaultVisible;
+ }
+@@ -87,6 +86,13 @@ export const THREAD_DETAILS_BLOCKS = [
+   { id: "environment", group: "workspace", label: msg("Environment and worktree") },
+   { id: "openIn", group: "workspace", label: msg("Open in editor") },
+   { id: "scripts", group: "workspace", label: msg("Project scripts") },
++  { id: "usage", group: null, label: msg("Usage limits") },
++  { id: "context", group: null, label: msg("Context window") },
++  {
++    id: "machineLoad",
++    group: null,
++    label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
++  },
+   { id: "branch", group: "versionControl", label: msg("Branch and pull request") },
+   { id: "git", group: "versionControl", label: msg("Git actions") },
+   { id: "repositories", group: "versionControl", label: msg("Repositories") },
+@@ -98,13 +104,6 @@ export const THREAD_DETAILS_BLOCKS = [
+   { id: "automations", group: null, label: msg("Automations") },
+   { id: "relationships", group: null, label: msg("Lineage and side chats") },
+   { id: "tasks", group: null, label: msg("Agent tasks") },
+-  { id: "usage", group: null, label: msg("Usage limits") },
+-  { id: "context", group: null, label: msg("Context window") },
+-  {
+-    id: "machineLoad",
+-    group: null,
+-    label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
+-  },
+ ] as const;
+ 
+ export type ThreadDetailsBlockId = (typeof THREAD_DETAILS_BLOCKS)[number]["id"];
