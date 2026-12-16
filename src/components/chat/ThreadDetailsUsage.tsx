@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -6,30 +8,32 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
-import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import {
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
-  type LimitAccount,
   type LimitPace,
   type LimitPool,
+  type LimitPoolWindow,
+  type LimitPresentations,
   paceOf,
   paceRemainingPercent,
   remainingPercent,
-  sortUsageWindows,
+  usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
 import { formatDuration } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
+import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
-import { usePrimarySettings } from "../../hooks/useSettings";
+import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
+import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { providerClients } from "../settings/providerDriverMeta";
@@ -39,6 +43,8 @@ import { UsageAccessDialog } from "../usage/UsageAccessDialog";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { nextPoolReset, poolSources } from "./ThreadDetailsUsage.logic";
+import type { TokenStatsView } from "./tokenStats";
 
 const PACE_LABEL: Record<LimitPace, string> = {
   ahead: msg("Ahead of pace"),
@@ -46,21 +52,20 @@ const PACE_LABEL: Record<LimitPace, string> = {
   under: msg("Under pace"),
 };
 
-const DAY_MS = 24 * 60 * 60 * 1_000;
-
 export interface ThreadDetailsUsageInput {
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly model: string | null;
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  readonly tokenStats?: TokenStatsView;
 }
 
 export type UsageTone = "error" | "warning" | null;
 
 function limitTone(left: number, pace: LimitPace | null = null): UsageTone {
   if (left <= 10) return "error";
-  if (left <= 22 || (pace === "ahead" && left <= 45)) return "warning";
+  if (left <= 20 || (pace === "ahead" && left <= 35)) return "warning";
   return null;
 }
 
@@ -76,162 +81,147 @@ function normalizeBucketName(raw: string): string {
     .replace(/\s+and\s+/gi, " / ");
 }
 
-function shortWindowTag(window: Pick<ServerProviderUsageWindow, "kind" | "label">): string {
+const TIME_WINDOW_SUFFIX_RE =
+  /^(?:5-?hour|session|weekly|monthly|\d+\s*(?:h|hr|hour|d|day|w|week)s?)$/i;
+
+/** Strips noisy boilerplate auth labels ("Google account") and extracts clean tier names. */
+function cleanPlanBadge(raw: string | undefined | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (/^(?:google|apple|github)\s+account$/i.test(trimmed)) return null;
+  if (/^(?:signed[\s-]in|authenticated|oauth|api[\s-]key|default)$/i.test(trimmed)) return null;
+  const tierMatch = /\b(Max(?:\s*\d+x)?|Pro|Plus|Team|Enterprise)\b/i.exec(trimmed);
+  if (tierMatch) {
+    const tier = tierMatch[1]!.replace(/\s+/g, " ");
+    return tier.charAt(0).toUpperCase() + tier.slice(1);
+  }
+  const shortened = trimmed
+    .replace(/^(?:ChatGPT|OpenAI|Claude|Anthropic|Google|Cursor)\s+/i, "")
+    .replace(/\s+Subscription.*$/i, "")
+    .replace(/\s+\$?\d+.*$/i, "")
+    .trim();
+  if (!shortened) return null;
+  return shortened.length > 9 ? `${shortened.slice(0, 8)}…` : shortened;
+}
+
+function splitBucketAndWindowLabel(
+  window: Pick<LimitPoolWindow, "kind" | "label">,
+  gt: ReturnType<typeof useGT>,
+): { readonly bucket: string; readonly rowLabel: string } {
   const separator = window.label.indexOf(" · ");
-  const suffix = (separator > 0 ? window.label.slice(separator + 3) : window.label).trim();
-  if (window.kind === "session" || /5-?hour|session/i.test(suffix)) return "5h";
-  if (window.kind === "weekly" || /week/i.test(suffix)) return "7d";
-  if (window.kind === "monthly" || /month/i.test(suffix)) return "30d";
-  if (/other|api/i.test(suffix)) return "API";
-  return suffix.length > 6 ? suffix.slice(0, 6) : suffix;
-}
-
-function windowsSignature(windows: readonly ServerProviderUsageWindow[]): string {
-  return windows
-    .map((w) => `${w.id}:${Math.round(w.usedPercent)}:${w.resetsAt ?? ""}`)
-    .sort()
-    .join("|");
-}
-
-/** Deduplicate hub accounts that mirror an already signed-in local instance with identical windows. */
-function dedupePoolAccounts(accounts: readonly LimitAccount[]): readonly LimitAccount[] {
-  if (accounts.length <= 1) return accounts;
-  const nativeSigs = new Set(
-    accounts
-      .filter((a) => a.environments.length > 0 && a.limits.windows.length > 0)
-      .map((a) => windowsSignature(a.limits.windows)),
-  );
-  return accounts.filter(
-    (a) =>
-      a.environments.length > 0 ||
-      a.limits.windows.length === 0 ||
-      !nativeSigs.has(windowsSignature(a.limits.windows)),
-  );
-}
-
-interface QuotaGaugeItem {
-  readonly key: string;
-  readonly tag: string;
-  readonly window: ServerProviderUsageWindow;
-}
-
-interface QuotaBucketRow {
-  readonly key: string;
-  readonly subTitle: string | null;
-  readonly plan: string | null;
-  readonly sourceLabel: string | null;
-  readonly earliestResetAt: number | null;
-  readonly earliestResetIso: string | null;
-  readonly items: readonly QuotaGaugeItem[];
-}
-
-function accountSubName(
-  account: LimitAccount,
-  familyName: string,
-  totalAccounts: number,
-  index: number,
-): string {
-  const custom = account.displayName?.trim() ?? "";
-  if (custom) {
-    const stripped = custom
-      .replace(new RegExp(`^${familyName}\\s*[-·:]?\\s*`, "i"), "")
-      .replace(/\s*\(CLIProxyAPI\)\s*/i, "")
-      .trim();
-    if (stripped && stripped.toLowerCase() !== familyName.toLowerCase()) return stripped;
-  }
-  if (totalAccounts <= 1) return "";
-  if (account.email) {
-    const local = account.email.split("@")[0]?.trim();
-    if (local) return local.length > 14 ? `${local.slice(0, 13)}…` : local;
-  }
-  if (account.plan) return account.plan;
-  if (account.sourceLabel) return account.sourceLabel;
-  return `#${index + 1}`;
-}
-
-function buildPoolBucketRows(
-  pool: LimitPool,
-  familyName: string,
-  now: number,
-): readonly QuotaBucketRow[] {
-  const accounts = dedupePoolAccounts(pool.accounts);
-  const rows: QuotaBucketRow[] = [];
-
-  accounts.forEach((account, accountIdx) => {
-    const ordered = sortUsageWindows(account.driver, account.limits.windows);
-    if (ordered.length === 0) return;
-
-    const groups = new Map<string, ServerProviderUsageWindow[]>();
-    for (const win of ordered) {
-      const sep = win.label.indexOf(" · ");
-      const bucket = sep > 0 ? normalizeBucketName(win.label.slice(0, sep)) : "";
-      const existing = groups.get(bucket);
-      if (existing) existing.push(win);
-      else groups.set(bucket, [win]);
+  if (separator > 0) {
+    const prefix = window.label.slice(0, separator).trim();
+    const suffix = window.label.slice(separator + 3).trim();
+    if (TIME_WINDOW_SUFFIX_RE.test(suffix)) {
+      const rowLabel =
+        window.kind === "session" || /5-?hour|session/i.test(suffix)
+          ? gt`Session`
+          : window.kind === "weekly" || /week/i.test(suffix)
+            ? gt`Weekly`
+            : suffix;
+      return { bucket: normalizeBucketName(prefix), rowLabel };
     }
+    return {
+      bucket: "",
+      rowLabel: window.label.length > 16 ? `${window.label.slice(0, 15)}…` : window.label,
+    };
+  }
+  const trimmed = window.label.trim();
+  const rowLabel =
+    window.kind === "session" || /5-?hour|session/i.test(trimmed)
+      ? gt`Session`
+      : window.kind === "weekly" || /^week(?:ly)?$/i.test(trimmed)
+        ? gt`Weekly`
+        : trimmed.length > 16
+          ? `${trimmed.slice(0, 15)}…`
+          : trimmed;
+  return { bucket: "", rowLabel };
+}
 
-    const acctName = accountSubName(account, familyName, accounts.length, accountIdx);
-    for (const [bucket, bucketWindows] of groups) {
-      const parts = [acctName, bucket].filter((part) => part.length > 0);
-      const subTitle = parts.length > 0 ? parts.join(" · ") : null;
+interface PooledBucketGroup {
+  readonly key: string;
+  readonly bucketTitle: string | null;
+  readonly nextResetAt: number | null;
+  readonly nextRestoresPercent: number | null;
+  readonly isUntouched: boolean;
+  readonly windows: readonly LimitPoolWindow[];
+}
 
-      let earliestResetAt: number | null = null;
-      let earliestResetIso: string | null = null;
-      for (const win of bucketWindows) {
-        if (!win.resetsAt) continue;
-        const parsed = Date.parse(win.resetsAt);
-        if (parsed > now && (earliestResetAt === null || parsed < earliestResetAt)) {
-          earliestResetAt = parsed;
-          earliestResetIso = win.resetsAt;
-        }
+function groupPooledWindows(pool: LimitPool, now: number): readonly PooledBucketGroup[] {
+  const ordered = displayLimitWindows(pool);
+  if (ordered.length === 0) return [];
+
+  const byBucket = new Map<string, LimitPoolWindow[]>();
+  for (const win of ordered) {
+    const sep = win.label.indexOf(" · ");
+    const suffix = sep > 0 ? win.label.slice(sep + 3).trim() : "";
+    const bucket =
+      sep > 0 && TIME_WINDOW_SUFFIX_RE.test(suffix)
+        ? normalizeBucketName(win.label.slice(0, sep))
+        : "";
+    const existing = byBucket.get(bucket);
+    if (existing) existing.push(win);
+    else byBucket.set(bucket, [win]);
+  }
+
+  const groups: PooledBucketGroup[] = [];
+  for (const [bucket, bucketWindows] of byBucket) {
+    let nextResetAt: number | null = null;
+    let nextRestoresPercent: number | null = null;
+
+    for (const win of bucketWindows) {
+      const next = nextPoolReset(win, now);
+      if (next && next.at > now && (nextResetAt === null || next.at < nextResetAt)) {
+        nextResetAt = next.at;
+        nextRestoresPercent = win.members.length > 1 ? next.restoresPercent : null;
       }
-
-      rows.push({
-        key: `${account.key}:${bucket}`,
-        subTitle,
-        plan: account.plan?.trim() || null,
-        sourceLabel: account.sourceLabel,
-        earliestResetAt,
-        earliestResetIso,
-        items: bucketWindows.map((win) => ({
-          key: `${account.key}:${win.id}`,
-          tag: shortWindowTag(win),
-          window: win,
-        })),
-      });
     }
-  });
 
-  return rows;
+    const isUntouched = bucketWindows.every((win) => Math.round(win.remainingPercent) >= 100);
+
+    groups.push({
+      key: `${pool.driver}:${bucket}`,
+      bucketTitle: bucket.length > 0 ? bucket : null,
+      nextResetAt,
+      nextRestoresPercent,
+      isUntouched,
+      windows: bucketWindows,
+    });
+  }
+
+  return groups;
 }
 
-/** Unified all-providers quota matrix: zero chips, every active pool & model bucket visible at once. */
+/** Unified all-providers pooled quota matrix — 1:1 identical math with the /usage page. */
 export function ThreadDetailsUsage({
   environmentId,
   providerInstanceId,
   providers,
   sources,
-}: Omit<ThreadDetailsUsageInput, "contextWindow" | "model"> & {
+}: Omit<ThreadDetailsUsageInput, "contextWindow" | "tokenStats" | "model"> & {
   readonly environmentId: EnvironmentId;
   readonly model?: string | null;
 }) {
   const gt = useGT();
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
+  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
+  const globalPresentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 
-  const presentations = new Map([
-    [
-      environmentId,
-      {
-        entry: { target: { label: "" } },
-        serverConfig: { providers, usageLimitSources: sources },
-      },
-    ],
-  ]);
+  const mergedPresentations = new Map<
+    EnvironmentId,
+    LimitPresentations extends ReadonlyMap<EnvironmentId, infer V> ? V : never
+  >(globalPresentations);
+  if (!mergedPresentations.has(environmentId)) {
+    mergedPresentations.set(environmentId, {
+      entry: { target: { label: "" } },
+      serverConfig: { providers, usageLimitSources: sources },
+    });
+  }
 
-  const accounts = collectLimitAccounts(presentations);
+  const accounts = collectLimitAccounts(mergedPresentations);
   const rawPools = collectLimitPools(accounts, now);
-  const httpSources = collectHttpQuotaSources(presentations);
+  const httpSources = collectHttpQuotaSources(mergedPresentations);
 
   const activeProvider = providers.find((entry) => entry.instanceId === providerInstanceId);
   const activeDriver = activeProvider?.driver ?? null;
@@ -267,13 +257,14 @@ export function ThreadDetailsUsage({
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="flex flex-col gap-2.5 px-1.5 py-0.5">
+      <div className="flex flex-col gap-3 py-0.5">
         {pools.map((pool, idx) => (
           <PoolMatrixBlock
             key={pool.driver}
             pool={pool}
             isActive={pool.driver === activeDriver}
             separated={idx > 0}
+            showUsed={showUsed}
             now={now}
           />
         ))}
@@ -284,6 +275,7 @@ export function ThreadDetailsUsage({
             label={acct.label}
             windows={acct.windows}
             separated={pools.length > 0 || idx > 0}
+            showUsed={showUsed}
             now={now}
           />
         ))}
@@ -305,120 +297,267 @@ function PoolMatrixBlock({
   pool,
   isActive,
   separated,
+  showUsed,
   now,
 }: {
   readonly pool: LimitPool;
   readonly isActive: boolean;
   readonly separated: boolean;
+  readonly showUsed: boolean;
   readonly now: number;
 }) {
+  const gt = useGT();
   const m = useMessages();
-  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const [collapsed, setCollapsed] = useState(false);
+  const [expandedIdleKeys, setExpandedIdleKeys] = useState<ReadonlySet<string>>(() => new Set());
   const familyName = driverFamilyName(pool.driver);
-  const rows = buildPoolBucketRows(pool, familyName, now);
-  if (rows.length === 0) return null;
+  const groups = groupPooledWindows(pool, now);
+  if (groups.length === 0) return null;
 
-  const uniqueAccounts = dedupePoolAccounts(pool.accounts);
-  const singleInlineRow = rows.length === 1 && rows[0]!.subTitle === null ? rows[0]! : null;
-  const poolPrimary = uniqueAccounts.length > 1 ? displayLimitWindows(pool)[0] : undefined;
-  const poolUsed = poolPrimary ? Math.round(100 - poolPrimary.remainingPercent) : null;
-
-  const formatReset = (at: number | null, iso: string | null) => {
-    if (at === null || iso === null || at <= now) return null;
-    const delta = at - now;
-    return delta <= DAY_MS
-      ? formatDuration(delta, m)
-      : formatUpcomingTimestamp(iso, timestampFormat, now, undefined, m);
-  };
-
-  const headerReset = singleInlineRow
-    ? formatReset(singleInlineRow.earliestResetAt, singleInlineRow.earliestResetIso)
+  const accountCount = pool.accounts.length;
+  const singlePlan = accountCount === 1 ? cleanPlanBadge(pool.accounts[0]?.plan) : null;
+  const singleGroup = groups.length === 1 && groups[0]!.bucketTitle === null ? groups[0]! : null;
+  const primaryWin = groups[0]?.windows[0];
+  const primaryDisplayPct = primaryWin
+    ? usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed)
     : null;
 
+  const formatResetBadge = (at: number | null, restoresPct: number | null) => {
+    if (at === null || at <= now) return null;
+    const dur = formatDuration(at - now, m);
+    return restoresPct !== null && restoresPct > 0 ? `+${restoresPct}% · ${dur}` : dur;
+  };
+
+  const headerReset = singleGroup
+    ? formatResetBadge(singleGroup.nextResetAt, singleGroup.nextRestoresPercent)
+    : null;
+
+  const toggleIdleGroup = (key: string) => {
+    setExpandedIdleKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   return (
-    <div className={cn("flex flex-col gap-1.5", separated && "border-t border-border/45 pt-2")}>
-      <div className="flex items-center justify-between gap-2 px-1">
-        <div className="flex min-w-0 items-center gap-1.5">
+    <div className={cn("flex flex-col gap-1.5", separated && "border-t border-border/55 pt-2.5")}>
+      <button
+        type="button"
+        onClick={() => setCollapsed((prev) => !prev)}
+        className="group/pool flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-start outline-none transition-colors hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.06]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
           <ProviderInstanceIcon
             driverKind={pool.driver}
             displayName={familyName}
-            accentColor={uniqueAccounts.length === 1 ? uniqueAccounts[0]?.accentColor : undefined}
+            accentColor={accountCount === 1 ? pool.accounts[0]?.accentColor : undefined}
             size="compact"
-            iconClassName="size-3.5"
+            iconClassName="size-4"
           />
-          <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+          <span className="shrink-0 text-sm font-semibold tracking-tight text-foreground">
             {familyName}
           </span>
           {isActive ? (
-            <span className="size-1.5 shrink-0 rounded-full bg-success" aria-hidden />
+            <span className="size-2 shrink-0 rounded-full bg-success" aria-hidden />
           ) : null}
-          {uniqueAccounts.length > 1 ? (
-            <span className="shrink-0 rounded bg-secondary/80 px-1.5 py-px text-3xs font-medium text-muted-foreground tabular-nums">
-              {poolUsed !== null
-                ? `×${uniqueAccounts.length} · ${poolUsed}%`
-                : `×${uniqueAccounts.length}`}
+          {accountCount > 1 ? (
+            <span className="shrink-0 rounded-md bg-secondary/80 px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+              {`×${accountCount}`}
             </span>
-          ) : singleInlineRow?.plan ? (
-            <span className="truncate rounded bg-secondary/70 px-1.5 py-px text-3xs font-medium text-muted-foreground">
-              {singleInlineRow.plan}
+          ) : singlePlan ? (
+            <span className="truncate rounded-md bg-secondary/75 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+              {singlePlan}
             </span>
           ) : null}
         </div>
 
-        {headerReset ? (
-          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-            {`↻ ${headerReset}`}
-          </span>
-        ) : null}
-      </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {collapsed && primaryDisplayPct !== null ? (
+            <span className="text-xs font-semibold text-muted-foreground tabular-nums">
+              {`${primaryDisplayPct}%`}
+            </span>
+          ) : headerReset ? (
+            <span className="text-xs text-muted-foreground tabular-nums">{`↻ ${headerReset}`}</span>
+          ) : null}
+          <ChevronDownIcon
+            aria-hidden
+            className={cn(
+              "size-3.5 text-muted-foreground/60 opacity-0 transition-all group-hover/pool:opacity-100",
+              collapsed && "-rotate-90 opacity-100",
+            )}
+          />
+        </div>
+      </button>
 
-      <div className="flex flex-col gap-1.5">
-        {rows.map((row) => {
-          const rowReset =
-            row.subTitle !== null ? formatReset(row.earliestResetAt, row.earliestResetIso) : null;
-          return (
-            <div key={row.key} className="flex flex-col gap-0.5 px-1">
-              {row.subTitle !== null ? (
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-2xs font-medium text-foreground/80">
-                      {row.subTitle}
-                    </span>
-                    {row.plan ? (
-                      <span className="shrink-0 text-3xs text-muted-foreground/80">{row.plan}</span>
+      {!collapsed ? (
+        <div className="flex flex-col gap-2">
+          {groups.map((group) => {
+            const groupReset =
+              group.bucketTitle !== null
+                ? formatResetBadge(group.nextResetAt, group.nextRestoresPercent)
+                : null;
+            const collapseIdle =
+              group.isUntouched &&
+              groups.length > 1 &&
+              group.bucketTitle !== null &&
+              !expandedIdleKeys.has(group.key);
+
+            if (collapseIdle) {
+              const idlePct = usageLimitDisplayPercent(100, showUsed);
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  onClick={() => toggleIdleGroup(group.key)}
+                  className="flex h-7 items-center justify-between gap-2 rounded-lg px-2.5 text-xs text-muted-foreground outline-none transition-colors hover:bg-black/[0.035] hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.06]"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 truncate">
+                    <ChevronRightIcon
+                      className="size-3.5 shrink-0 text-muted-foreground/70"
+                      aria-hidden
+                    />
+                    <span className="truncate font-medium">{group.bucketTitle}</span>
+                  </span>
+                  <span className="shrink-0 font-semibold tabular-nums">{`${idlePct}%`}</span>
+                </button>
+              );
+            }
+
+            return (
+              <div key={group.key} className="flex flex-col gap-0.5">
+                {group.bucketTitle !== null ? (
+                  <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {group.isUntouched && groups.length > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleIdleGroup(group.key)}
+                          className="flex min-w-0 items-center gap-1 rounded text-xs font-medium text-foreground/90 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        >
+                          <ChevronDownIcon
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                            aria-hidden
+                          />
+                          <span className="truncate">{group.bucketTitle}</span>
+                        </button>
+                      ) : (
+                        <span className="truncate text-xs font-medium text-foreground/90">
+                          {group.bucketTitle}
+                        </span>
+                      )}
+                    </div>
+                    {groupReset ? (
+                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                        {`↻ ${groupReset}`}
+                      </span>
                     ) : null}
                   </div>
-                  {rowReset ? (
-                    <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-                      {`↻ ${rowReset}`}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
+                ) : null}
 
-              <div
-                className={cn(
-                  "grid gap-x-2.5 gap-y-1",
-                  row.items.length === 1 ? "grid-cols-1" : "grid-cols-2",
-                )}
-              >
-                {row.items.map((item) => (
-                  <CompactWindowGauge
-                    key={item.key}
-                    tag={item.tag}
-                    contextTitle={row.subTitle ? `${familyName} · ${row.subTitle}` : familyName}
-                    plan={row.plan}
-                    sourceLabel={row.sourceLabel}
-                    window={item.window}
-                    now={now}
-                  />
-                ))}
+                <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+                  {group.windows.map((win) => (
+                    <PooledWindowRow
+                      key={`${group.key}:${win.id}`}
+                      label={splitBucketAndWindowLabel(win, gt).rowLabel}
+                      window={win}
+                      showUsed={showUsed}
+                      now={now}
+                    />
+                  ))}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function PooledWindowRow({
+  label,
+  window,
+  showUsed,
+  now,
+}: {
+  readonly label: string;
+  readonly window: LimitPoolWindow;
+  readonly showUsed: boolean;
+  readonly now: number;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const left = window.remainingPercent;
+  const displayed = usageLimitDisplayPercent(left, showUsed);
+  const accounts = window.members.length;
+  const from = poolSources(window);
+  const sourceLabels = [...from.hubs, ...(from.signedIn ? [gt`Signed-in accounts`] : [])];
+  const next = nextPoolReset(window, now);
+  const resetsAt = next?.member.window.resetsAt;
+  const reset =
+    next && resetsAt
+      ? {
+          duration: formatDuration(next.at - now, m),
+          time: formatUpcomingTimestamp(resetsAt, timestampFormat, now, undefined, m),
+        }
+      : null;
+
+  const memberBreakdown =
+    accounts > 1
+      ? window.members
+          .map(
+            (member) => `${usageLimitDisplayPercent(remainingPercent(member.window), showUsed)}%`,
+          )
+          .join(" · ")
+      : null;
+
+  const details = [
+    memberBreakdown ? `×${accounts}: ${memberBreakdown}` : null,
+    window.pace ? m(PACE_LABEL[window.pace]) : null,
+    next && reset
+      ? accounts > 1
+        ? gt`+${{ percent: next.restoresPercent }}% in ${{ duration: reset.duration }} · ${{ time: reset.time }}`
+        : gt`Resets in ${{ duration: reset.duration }} · ${{ time: reset.time }}`
+      : null,
+    sourceLabels.length > 0 ? gt`From ${{ sources: sourceLabels.join(", ") }}` : null,
+  ].filter((detail): detail is string => detail !== null);
+
+  return (
+    <UsageRow
+      label={label}
+      fill={displayed}
+      tone={limitTone(left, window.pace)}
+      tick={
+        window.paceRemainingPercent === null
+          ? null
+          : usageLimitDisplayPercent(window.paceRemainingPercent, showUsed)
+      }
+      value={`${displayed}%`}
+      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
+      description={details}
+      opensUsage
+      tooltip={
+        <>
+          <span className="font-medium text-foreground">
+            {showUsed
+              ? accounts > 1
+                ? gt`${{ label: window.label }}: ${{ used: displayed }}% used across ${{ accounts }} accounts`
+                : gt`${{ label: window.label }}: ${{ used: displayed }}% used`
+              : accounts > 1
+                ? gt`${{ label: window.label }}: ${{ left }}% left across ${{ accounts }} accounts`
+                : gt`${{ label: window.label }}: ${{ left }}% left`}
+          </span>
+          {details.map((detail) => (
+            <span key={detail} className="text-muted-foreground">
+              {detail}
+            </span>
+          ))}
+        </>
+      }
+    />
   );
 }
 
@@ -426,31 +565,28 @@ function HttpQuotaBlock({
   label,
   windows,
   separated,
+  showUsed,
   now,
 }: {
   readonly label: string;
   readonly windows: readonly ServerProviderUsageWindow[];
   readonly separated: boolean;
+  readonly showUsed: boolean;
   readonly now: number;
 }) {
+  const gt = useGT();
   if (windows.length === 0) return null;
   return (
-    <div className={cn("flex flex-col gap-1 px-1", separated && "border-t border-border/45 pt-2")}>
-      <span className="truncate text-xs font-semibold text-foreground">{label}</span>
-      <div
-        className={cn(
-          "grid gap-x-2.5 gap-y-1",
-          windows.length === 1 ? "grid-cols-1" : "grid-cols-2",
-        )}
-      >
+    <div className={cn("flex flex-col gap-1", separated && "border-t border-border/55 pt-2.5")}>
+      <span className="truncate px-2.5 text-sm font-semibold text-foreground">{label}</span>
+      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         {windows.map((win) => (
-          <CompactWindowGauge
+          <HttpWindowRow
             key={win.id}
-            tag={shortWindowTag(win)}
+            label={splitBucketAndWindowLabel(win, gt).rowLabel}
             contextTitle={label}
-            plan={null}
-            sourceLabel={null}
             window={win}
+            showUsed={showUsed}
             now={now}
           />
         ))}
@@ -459,30 +595,26 @@ function HttpQuotaBlock({
   );
 }
 
-function CompactWindowGauge({
-  tag,
+function HttpWindowRow({
+  label,
   contextTitle,
-  plan,
-  sourceLabel,
   window,
+  showUsed,
   now,
 }: {
-  readonly tag: string;
+  readonly label: string;
   readonly contextTitle: string;
-  readonly plan: string | null;
-  readonly sourceLabel: string | null;
   readonly window: ServerProviderUsageWindow;
+  readonly showUsed: boolean;
   readonly now: number;
 }) {
   const gt = useGT();
   const m = useMessages();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const left = remainingPercent(window);
-  const used = Math.round(Math.max(0, Math.min(100, 100 - left)));
+  const displayed = usageLimitDisplayPercent(left, showUsed);
   const pace = paceOf(window, now);
   const timeLeft = paceRemainingPercent(window, now);
-  const elapsedTick =
-    timeLeft === null ? null : Math.round(Math.max(0, Math.min(100, 100 - timeLeft)));
   const tone = limitTone(left, pace);
   const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
 
@@ -493,76 +625,33 @@ function CompactWindowGauge({
     window.resetsAt && resetsAt > now
       ? gt`Resets in ${{ duration: formatDuration(resetsAt - now, m) }} · ${{ time: formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m) }}`
       : null,
-    plan ? `${plan}${sourceLabel ? ` · ${sourceLabel}` : ""}` : sourceLabel,
   ].filter((item): item is string => Boolean(item));
 
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Link
-            to="/usage"
-            aria-label={`${contextTitle} ${window.label}: ${used}%`}
-            className="group flex h-5 min-w-0 items-center gap-1.5 rounded-md px-1 -mx-1 outline-none transition-colors hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08]"
-          />
-        }
-      >
-        <span className="w-4 shrink-0 text-2xs font-medium text-muted-foreground group-hover:text-foreground">
-          {tag}
-        </span>
-
-        <span className="relative h-1.5 min-w-6 flex-1 rounded-full bg-muted-foreground/20 dark:bg-white/12">
-          {used > 0 ? (
-            <span
-              className={cn(
-                "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
-                tone === "error"
-                  ? "bg-error"
-                  : tone === "warning"
-                    ? "bg-warning"
-                    : "bg-foreground/85",
-              )}
-              style={{ width: `max(${used}%, 4px)` }}
-            />
-          ) : null}
-          {elapsedTick !== null ? (
-            <span
-              aria-hidden
-              className="absolute -top-[2.5px] h-[11px] w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
-              style={{ left: `clamp(1px, ${elapsedTick}%, calc(100% - 1px))` }}
-            />
-          ) : null}
-        </span>
-
-        <span
-          className={cn(
-            "w-7 shrink-0 text-end text-2xs font-semibold tabular-nums",
-            tone === "error"
-              ? "text-error-foreground"
-              : tone === "warning"
-                ? "text-warning-foreground"
-                : used === 0
-                  ? "text-muted-foreground/65"
-                  : "text-foreground/90",
-          )}
-        >
-          {`${used}%`}
-        </span>
-      </TooltipTrigger>
-      <TooltipPopup side="left" sideOffset={16}>
-        <div className="flex flex-col gap-0.5">
+    <UsageRow
+      label={label}
+      fill={displayed}
+      tone={tone}
+      tick={timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)}
+      value={`${displayed}%`}
+      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
+      description={details}
+      opensUsage
+      tooltip={
+        <>
           <span className="font-medium text-foreground">
-            {`${gt`${{ label: `${contextTitle} · ${tag}` }}: ${{ used }}% used`} (${gt`${{ left }}% left`})`}
+            {showUsed
+              ? gt`${{ label: `${contextTitle} · ${label}` }}: ${{ used: displayed }}% used`
+              : gt`${{ label: `${contextTitle} · ${label}` }}: ${{ left }}% left`}
           </span>
           {details.map((detail) => (
             <span key={detail} className="text-muted-foreground">
               {detail}
             </span>
           ))}
-          <span className="text-muted-foreground">{gt`Open usage`}</span>
-        </div>
-      </TooltipPopup>
-    </Tooltip>
+        </>
+      }
+    />
   );
 }
 
@@ -584,7 +673,7 @@ function UsageAccessRow({
   const label = provider.displayName?.trim() || driverFamilyName(provider.driver);
   return (
     <>
-      <div className="flex h-6 items-center justify-between gap-2 px-1 text-xs">
+      <div className="flex h-7 items-center justify-between gap-2 px-2.5 text-xs">
         <span className="truncate text-muted-foreground">{label}</span>
         {canAnswer ? (
           <Button size="micro" variant="outline" onClick={() => setOpen(true)}>
@@ -611,8 +700,14 @@ function UsageAccessRow({
   );
 }
 
-/** The thread's context window plus live session telemetry (cache hit %, tok/s, output, tools, cost). */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+/** The thread's context window plus live prompt-cache hit % and output generation speed. */
+export function ThreadDetailsContext({
+  usage,
+  stats,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly stats?: TokenStatsView | undefined;
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -629,63 +724,28 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const formattingLocale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
 
-  const cacheHitPct =
+  const fallbackCachePct =
     usage.lastInputTokens != null &&
     usage.lastInputTokens > 0 &&
     usage.lastCachedInputTokens != null
-      ? Math.round((usage.lastCachedInputTokens / usage.lastInputTokens) * 100)
+      ? (usage.lastCachedInputTokens / usage.lastInputTokens) * 100
       : usage.inputTokens != null && usage.inputTokens > 0 && usage.cachedInputTokens != null
-        ? Math.round((usage.cachedInputTokens / usage.inputTokens) * 100)
+        ? (usage.cachedInputTokens / usage.inputTokens) * 100
         : null;
 
-  const tokPerSec =
+  const rawCachePct = stats?.cacheHitPercent ?? fallbackCachePct;
+  const cachePct =
+    rawCachePct !== null ? Math.round(Math.max(0, Math.min(100, rawCachePct))) : null;
+
+  const fallbackSpeed =
     usage.outputTokens != null &&
     usage.outputTokens > 0 &&
     usage.durationMs != null &&
     usage.durationMs >= 500
-      ? Math.round(usage.outputTokens / (usage.durationMs / 1_000))
+      ? usage.outputTokens / (usage.durationMs / 1_000)
       : null;
-
-  const microPills: Array<{
-    readonly key: string;
-    readonly text: string;
-    readonly highlight?: boolean;
-  }> = [];
-  if (cacheHitPct !== null && cacheHitPct > 0) {
-    microPills.push({
-      key: "cache",
-      text: gt`Cache ${{ pct: Math.min(100, cacheHitPct) }}%`,
-      highlight: cacheHitPct >= 70,
-    });
-  }
-  if (tokPerSec !== null && tokPerSec > 0) {
-    microPills.push({ key: "speed", text: `${tokPerSec} tok/s` });
-  }
-  if (usage.outputTokens != null && usage.outputTokens > 0) {
-    microPills.push({
-      key: "out",
-      text: gt`Out ${{ tokens: formatContextWindowTokens(usage.outputTokens, formattingLocale) }}`,
-    });
-  }
-  if (usage.reasoningOutputTokens != null && usage.reasoningOutputTokens > 0) {
-    microPills.push({
-      key: "think",
-      text: gt`Think ${{ tokens: formatContextWindowTokens(usage.reasoningOutputTokens, formattingLocale) }}`,
-    });
-  }
-  if (usage.toolUses != null && usage.toolUses > 0) {
-    microPills.push({ key: "tools", text: gt`Tools ${{ count: usage.toolUses }}` });
-  }
-  if (usage.cost != null && usage.cost.amount > 0) {
-    const prefix = usage.cost.currency === "USD" ? "$" : `${usage.cost.currency} `;
-    microPills.push({ key: "cost", text: `${prefix}${usage.cost.amount.toFixed(2)}` });
-  }
-  if (microPills.length < 2 && usage.remainingTokens != null && usage.remainingTokens > 0) {
-    microPills.push({
-      key: "free",
-      text: gt`Free ${{ tokens: formatContextWindowTokens(usage.remainingTokens, formattingLocale) }}`,
-    });
-  }
+  const rawSpeed = stats?.tokensPerSecond ?? fallbackSpeed;
+  const speed = rawSpeed !== null && rawSpeed > 0 ? Math.round(rawSpeed) : null;
 
   const valueText =
     maxTokens !== null
@@ -701,54 +761,63 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="flex flex-col gap-1">
-        <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-2.5 text-xs">
-          <UsageRow
-            label={gt({ context: "context window row label" })`Context`}
-            fill={used}
-            tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
-            tick={tick}
-            muted
-            value={valueText}
-            ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
-            tooltip={
-              <>
-                <span className="text-foreground">
-                  {used !== null
-                    ? gt`Context: ${{ used }}% used`
-                    : gt`Context: ${{ usedTokens }} tokens used`}
+      <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-3 text-xs">
+        <UsageRow
+          label={gt({ context: "context window row label" })`Context`}
+          fill={used}
+          tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+          tick={tick}
+          muted
+          value={valueText}
+          ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
+          tooltip={
+            <>
+              <span className="text-foreground">
+                {used !== null
+                  ? gt`Context: ${{ used }}% used`
+                  : gt`Context: ${{ usedTokens }} tokens used`}
+              </span>
+              {maxTokens !== null ? (
+                <span className="text-muted-foreground">
+                  {gt`${{ used: usage.usedTokens.toLocaleString(locale) }} of ${{ max: maxTokens.toLocaleString(locale) }} tokens`}
                 </span>
-                {maxTokens !== null ? (
-                  <span className="text-muted-foreground">
-                    {gt`${{ used: usage.usedTokens.toLocaleString(locale) }} of ${{ max: maxTokens.toLocaleString(locale) }} tokens`}
-                  </span>
-                ) : null}
-                {threshold !== null && threshold > 0 ? (
-                  <span className="text-muted-foreground">
-                    {formatContextWindowCompactionMessage(threshold, m)}
-                  </span>
-                ) : null}
-              </>
+              ) : null}
+              {threshold !== null && threshold > 0 ? (
+                <span className="text-muted-foreground">
+                  {formatContextWindowCompactionMessage(threshold, m)}
+                </span>
+              ) : null}
+            </>
+          }
+        />
+
+        {cachePct !== null ? (
+          <UsageRow
+            label={gt({ context: "prompt cache hit rate row label" })`Cache`}
+            fill={cachePct}
+            tone={null}
+            muted
+            value={`${cachePct}%`}
+            tooltip={
+              <span className="text-foreground">
+                {gt`Share of the latest request's input read from the prompt cache`}
+              </span>
             }
           />
-        </div>
+        ) : null}
 
-        {microPills.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1 px-2.5 pb-0.5">
-            {microPills.map((pill) => (
-              <span
-                key={pill.key}
-                className={cn(
-                  "rounded-md border px-1.5 py-0.5 text-3xs font-medium tabular-nums",
-                  pill.highlight
-                    ? "border-success/30 bg-success/10 text-success-foreground"
-                    : "border-border/60 bg-secondary/55 text-muted-foreground",
-                )}
-              >
-                {pill.text}
+        {speed !== null ? (
+          <UsageRow
+            label={gt({ context: "model output speed row label" })`Speed`}
+            fill={null}
+            tone={null}
+            value={gt`${{ speed }} tok/s`}
+            tooltip={
+              <span className="text-foreground">
+                {gt`Output tokens per second over the last 5 model responses`}
               </span>
-            ))}
-          </div>
+            }
+          />
         ) : null}
       </div>
     </ThreadDetailsSection>
@@ -785,7 +854,7 @@ export function UsageRow({
     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
     "aria-describedby": description.length > 0 ? descriptionId : undefined,
     className: cn(
-      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+      "col-span-3 grid h-7 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
       opensUsage
         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
         : "cursor-default",
@@ -798,11 +867,11 @@ export function UsageRow({
           opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
         }
       >
-        <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
+        <span className="max-w-32 truncate text-xs text-muted-foreground group-hover:text-foreground">
           {label}
         </span>
         {fill !== null ? (
-          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/12">
+          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/15">
             {fill > 0 ? (
               <span
                 className={cn(
@@ -812,8 +881,8 @@ export function UsageRow({
                     : tone === "warning"
                       ? "bg-warning"
                       : muted
-                        ? "bg-foreground/80"
-                        : "bg-foreground/85",
+                        ? "bg-foreground/85"
+                        : "bg-foreground/90",
                 )}
                 style={{ width: `max(${fill}%, 4px)` }}
               />
@@ -821,7 +890,7 @@ export function UsageRow({
             {tick !== null ? (
               <span
                 aria-hidden
-                className="absolute -top-[2.5px] h-[11px] w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
+                className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/85"
                 style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
               />
             ) : null}
@@ -829,15 +898,15 @@ export function UsageRow({
         ) : null}
         <span
           className={cn(
-            "text-end font-medium whitespace-nowrap tabular-nums",
+            "text-end text-xs font-semibold whitespace-nowrap tabular-nums",
             fill === null && "col-span-2",
             tone === "error"
               ? "text-error-foreground"
               : tone === "warning"
                 ? "text-warning-foreground"
                 : fill === null
-                  ? "text-muted-foreground"
-                  : "text-foreground/85",
+                  ? "text-foreground/85"
+                  : "text-foreground/90",
           )}
         >
           {value}

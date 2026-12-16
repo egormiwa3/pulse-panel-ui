@@ -46,7 +46,7 @@ git checkout -B pulse-panel-ui
 git apply --3way "$PATCH_FILE"
 
 vp i
-vp run --filter @t3tools/web typecheck
+vp run --filter @t3tools/shared --filter @t3tools/web typecheck
 (cd apps/web && vp build)
 
 echo ""

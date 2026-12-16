@@ -1,8 +1,218 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 51218a9e..e8ea965c 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -245,6 +245,7 @@ import {
+   useThreadHandoffBannerItem,
+ } from "./chat/ThreadHandoffBanner";
+ import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
++import { finalStepFor, latestTurnTotals, useTokenStats } from "./chat/tokenStats";
+ import { ComposerContextPermissions } from "./ComposerContextPermissions";
+ import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
+ import { isEditableFocused } from "../lib/editableFocus";
+@@ -1256,6 +1257,18 @@ export default function ChatView(props: ChatViewProps) {
+   })();
+   const activeThreadRef = useActiveThreadRef(activeThread);
+   const activeThreadKey = activeThreadRef ? scopedThreadKey(activeThreadRef) : null;
++  const tokenStats = useTokenStats(
++    activeThreadLiveTokenUsage,
++    activeThreadKey,
++    finalStepFor(
++      activeProviderThread?.driver,
++      serverProjection?.providerTurns.find(
++        (turn) => turn.tokenUsage === activeThreadLiveTokenUsage,
++      ),
++      serverVisibleTurnItems ?? [],
++    ),
++    latestTurnTotals(serverProjection?.providerTurns ?? [], activeProviderThread?.id),
++  );
+   const activeEnvironmentServerBrowser = useEnvironmentSupportsServerBrowser(
+     activeThreadRef?.environmentId ?? null,
+   );
+@@ -4625,6 +4638,7 @@ export default function ChatView(props: ChatViewProps) {
+                     providers: providerStatuses,
+                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
+                     contextWindow: activeContextWindow,
++                    tokenStats,
+                   }}
+                   taskList={detailsTaskList}
+                 />
+diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
+index eb1ec0e0..3532d448 100644
+--- a/apps/web/src/components/chat/ModelPickerContent.tsx
++++ b/apps/web/src/components/chat/ModelPickerContent.tsx
+@@ -73,7 +73,9 @@ import {
+   shouldShowInstanceBadge,
+   type ProviderInstanceEntry,
+ } from "../../providerInstances";
+-import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
++import { providerModelKey, recentModelRanks, sortProviderModelItems } from "../../modelOrdering";
++import { useQuietThreadShells } from "../../state/entities";
++import { useNowMinute } from "../../hooks/useNowMinute";
+ import { hasRuntimeModelCatalog } from "../../providerModels";
+ 
+ type ModelPickerItem = {
+@@ -470,6 +472,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     instanceId: selectedInstanceId === "favorites" ? undefined : selectedInstanceId,
+   });
+   const favoritesSet = new Set(favorites.map((fav) => providerModelKey(fav.provider, fav.model)));
++  // Your most-used models lead the Favorites tab, starred or not.
++  const threadShells = useQuietThreadShells();
++  const nowMinute = useNowMinute();
++  const recentRanks = recentModelRanks(
++    threadShells.filter((thread) => thread.environmentId === props.environmentId),
++    Date.parse(`${nowMinute}:00Z`),
++  );
++  const isInFavoritesTab = (model: { instanceId: ProviderInstanceId; slug: string }) => {
++    const key = providerModelKey(model.instanceId, model.slug);
++    return favoritesSet.has(key) || recentRanks.has(key);
++  };
+   const [expandedLegacyInstances, setExpandedLegacyInstances] = useState(
+     () =>
+       new Set<ProviderInstanceId>(
+@@ -656,7 +669,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     for (const model of flatModels) {
+       if (!matchesLockedProvider(model)) continue;
+       const isFavorite = favoritesSet.has(providerModelKey(model.instanceId, model.slug));
+-      if (isFavorite) addRow("favorites");
++      if (isInFavoritesTab(model)) addRow("favorites");
+       if (model.isLegacy && !isFavorite) {
+         tabsWithLegacyRow.add(model.instanceId);
+       } else {
+@@ -720,12 +733,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     if (lockedProvider !== null) {
+       result = result.filter((m) => matchesLockedProvider(m));
+       if (selectedInstanceId === "favorites") {
+-        result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
++        result = result.filter(isInFavoritesTab);
+       } else {
+         result = result.filter((m) => m.instanceId === selectedInstanceId);
+       }
+     } else if (selectedInstanceId === "favorites") {
+-      result = result.filter((m) => favoritesSet.has(providerModelKey(m.instanceId, m.slug)));
++      result = result.filter(isInFavoritesTab);
+     } else {
+       result = result.filter((m) => m.instanceId === selectedInstanceId);
+     }
+@@ -734,6 +747,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+       favoriteModelKeys: favoritesSet,
+       groupFavorites: selectedInstanceId !== "favorites",
+       instanceOrder: selectedInstanceId === "favorites" ? instanceOrder : [],
++      ...(selectedInstanceId === "favorites" ? { recentRanks } : {}),
+     });
+   })();
+ 
+@@ -882,6 +896,24 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+       ),
+     ))();
+ 
++  // Headings split the Favorites tab into most-used rows and the remaining favorites.
++  const headingByKey = new Map<string, string>();
++  if (selectedInstanceId === "favorites" && !isSearching && recentRanks.size > 0) {
++    const isRecent = (model: ModelPickerItem) =>
++      recentRanks.has(providerModelKey(model.instanceId, model.slug));
++    const firstRecent = visibleModels.find(isRecent);
++    const firstFavorite = visibleModels.find((model) => !isRecent(model));
++    if (firstRecent) {
++      headingByKey.set(modelPickerModelKey(firstRecent.instanceId, firstRecent.slug), gt`Recent`);
++    }
++    if (firstFavorite) {
++      headingByKey.set(
++        modelPickerModelKey(firstFavorite.instanceId, firstFavorite.slug),
++        gt`Favorites`,
++      );
++    }
++  }
++
+   const modelJumpLabelByKey = modelJumpLabelsByKey(
+     modelJumpModelKeys,
+     keybindings,
+@@ -895,6 +927,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+   const modelListExtraData = {
+     badgedInstanceIds,
+     favoritesSet,
++    headingByKey,
+     modelJumpLabelByKey,
+     activeModelKey,
+     selectedModelKeySet,
+@@ -1214,33 +1247,41 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+                 }
+                 const disabledReason =
+                   getModelDisabledReason?.(model.instanceId, model.slug) ?? null;
++                const heading = headingByKey.get(modelKey);
+                 return (
+-                  <ModelListRow
+-                    key={modelKey}
+-                    index={index}
+-                    slug={model.slug}
+-                    name={model.name}
+-                    subProvider={model.subProvider}
+-                    instanceId={model.instanceId}
+-                    driverKind={model.driverKind}
+-                    providerDisplayName={model.instanceDisplayName}
+-                    providerAccentColor={model.instanceAccentColor}
+-                    acpRegistryAgentId={model.acpRegistryAgentId}
+-                    acpRegistryIconUrl={model.acpRegistryIconUrl}
+-                    isFavorite={favoritesSet.has(providerModelKey(model.instanceId, model.slug))}
+-                    isSelected={
+-                      selectedModelKeys !== undefined
+-                        ? selectedModelKeySet.has(modelKey)
+-                        : modelKey === activeModelKey
+-                    }
+-                    favoriteStarOnHover={selectedInstanceId === "favorites" && !isSearching}
+-                    showInstanceBadge={badgedInstanceIds.has(model.instanceId)}
+-                    showNewBadge={model.badge === "new"}
+-                    unavailable={model.isUnavailable === true}
+-                    jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
+-                    disabledReason={disabledReason}
+-                    onToggleFavorite={toggleFavorite}
+-                  />
++                  <>
++                    {heading ? (
++                      <div className="px-2 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">
++                        {heading}
++                      </div>
++                    ) : null}
++                    <ModelListRow
++                      key={modelKey}
++                      index={index}
++                      slug={model.slug}
++                      name={model.name}
++                      subProvider={model.subProvider}
++                      instanceId={model.instanceId}
++                      driverKind={model.driverKind}
++                      providerDisplayName={model.instanceDisplayName}
++                      providerAccentColor={model.instanceAccentColor}
++                      acpRegistryAgentId={model.acpRegistryAgentId}
++                      acpRegistryIconUrl={model.acpRegistryIconUrl}
++                      isFavorite={favoritesSet.has(providerModelKey(model.instanceId, model.slug))}
++                      isSelected={
++                        selectedModelKeys !== undefined
++                          ? selectedModelKeySet.has(modelKey)
++                          : modelKey === activeModelKey
++                      }
++                      favoriteStarOnHover={selectedInstanceId === "favorites" && !isSearching}
++                      showInstanceBadge={badgedInstanceIds.has(model.instanceId)}
++                      showNewBadge={model.badge === "new"}
++                      unavailable={model.isUnavailable === true}
++                      jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
++                      disabledReason={disabledReason}
++                      onToggleFavorite={toggleFavorite}
++                    />
++                  </>
+                 );
+               }}
+             />
 diff --git a/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx b/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
-index 36c2260c..c59c6189 100644
+index 36c2260c..b366440a 100644
 --- a/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
-@@ -40,6 +40,49 @@ const readServerDocumentVisible = () => true;
+@@ -37,9 +37,59 @@ function readDocumentVisible(): boolean {
+ 
+ const readServerDocumentVisible = () => true;
+ 
++const GIB = 1024 ** 3;
++
  const toneOf = (level: HostPressureLevel | undefined): UsageTone =>
    level === "severe" ? "error" : level === "elevated" ? "warning" : null;
  
@@ -13,18 +223,22 @@ index 36c2260c..c59c6189 100644
 +  readonly points: ReadonlyArray<number>;
 +  readonly tone: UsageTone;
 +}) {
-+  if (points.length < 2) return null;
-+  const width = 68;
-+  const height = 14;
-+  const step = width / Math.max(1, points.length - 1);
-+  const coords = points.map((pct, idx) => {
-+    const x = Number((idx * step).toFixed(1));
++  if (points.length === 0) return null;
++  const samples = points.length === 1 ? [points[0]!, points[0]!] : points;
++  const width = 64;
++  const height = 16;
++  const padX = 2;
++  const innerW = width - padX * 2;
++  const step = innerW / Math.max(1, samples.length - 1);
++  const coords = samples.map((pct, idx) => {
++    const x = Number((padX + idx * step).toFixed(1));
 +    const clamped = Math.max(0, Math.min(100, pct));
-+    const y = Number((height - 1.5 - (clamped / 100) * (height - 3)).toFixed(1));
-+    return `${x},${y}`;
++    const y = Number((height - 2.5 - (clamped / 100) * (height - 5)).toFixed(1));
++    return { x, y };
 +  });
-+  const linePath = `M ${coords.join(" L ")}`;
-+  const areaPath = `${linePath} L ${width},${height} L 0,${height} Z`;
++  const last = coords.at(-1)!;
++  const linePath = `M ${coords.map((c) => `${c.x},${c.y}`).join(" L ")}`;
++  const areaPath = `${linePath} L ${last.x},${height} L ${coords[0]!.x},${height} Z`;
 +  const strokeClass =
 +    tone === "error" ? "text-error" : tone === "warning" ? "text-warning" : "text-success";
 +
@@ -41,10 +255,11 @@ index 36c2260c..c59c6189 100644
 +        d={linePath}
 +        fill="none"
 +        stroke="currentColor"
-+        strokeWidth={1.35}
++        strokeWidth={1.5}
 +        strokeLinecap="round"
 +        strokeLinejoin="round"
 +      />
++      <circle cx={last.x} cy={last.y} r={2} fill="currentColor" />
 +    </svg>
 +  );
 +}
@@ -52,7 +267,7 @@ index 36c2260c..c59c6189 100644
  function DiskTooltip({
    storage,
    diskPressure,
-@@ -174,16 +217,68 @@ export function ThreadDetailsMachineLoad({
+@@ -174,16 +224,68 @@ export function ThreadDetailsMachineLoad({
    // stay hidden until a sample newer than the one held when the connection dropped arrives.
    const sample = result._tag === "Success" ? result.value : null;
    const [staleSample, setStaleSample] = useState<typeof sample>(null);
@@ -90,30 +305,30 @@ index 36c2260c..c59c6189 100644
        : toneOf(worstHostPressureLevel({ ...pressure, memory: "none", disk: "none" }));
 +  const cpuTone: UsageTone =
 +    rawCpuTone ??
-+    (cpuPct !== null && cpuPct >= 90
++    (cpuPct !== null && cpuPct >= 92
 +      ? "error"
-+      : cpuPct !== null && cpuPct >= 75
++      : cpuPct !== null && cpuPct >= 80
 +        ? "warning"
 +        : null);
 +  const memTone: UsageTone =
 +    toneOf(pressure?.memory) ??
-+    (memPct !== null && memPct >= 92
++    (memPct !== null && memPct >= 93
 +      ? "error"
-+      : memPct !== null && memPct >= 82
++      : memPct !== null && memPct >= 84
 +        ? "warning"
 +        : null);
-+  const diskPct = storage?.primary.usedPercent ?? null;
++  const freeDiskBytes = storage?.primary.freeBytes ?? null;
 +  const diskTone: UsageTone =
 +    toneOf(pressure?.disk) ??
-+    (diskPct !== null && diskPct >= 92
++    (freeDiskBytes !== null && freeDiskBytes < 8 * GIB
 +      ? "error"
-+      : diskPct !== null && diskPct >= 85
++      : freeDiskBytes !== null && freeDiskBytes < 18 * GIB
 +        ? "warning"
 +        : null);
-+  const worstTone: UsageTone =
-+    cpuTone === "error" || memTone === "error" || diskTone === "error"
++  const computeTone: UsageTone =
++    cpuTone === "error" || memTone === "error"
 +      ? "error"
-+      : cpuTone === "warning" || memTone === "warning" || diskTone === "warning"
++      : cpuTone === "warning" || memTone === "warning"
 +        ? "warning"
 +        : null;
 +  const sparkPoints = cpuHistory.envId === environmentId ? cpuHistory.points : [];
@@ -122,7 +337,7 @@ index 36c2260c..c59c6189 100644
    return (
      <ThreadDetailsSection
        headingId="thread-details-machine-load-heading"
-@@ -191,63 +286,111 @@ export function ThreadDetailsMachineLoad({
+@@ -191,63 +293,104 @@ export function ThreadDetailsMachineLoad({
        showHeading={false}
        data-thread-details-compact-rows
      >
@@ -166,18 +381,18 @@ index 36c2260c..c59c6189 100644
 -                : gt`Agents keep waiting while the system frees up memory.`}
 +      <div className="flex flex-col gap-1">
 +        <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
-+          <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
++          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
 +            <span
 +              aria-hidden
 +              className={
-+                worstTone === "error"
-+                  ? "size-1.5 rounded-full bg-error"
-+                  : worstTone === "warning"
-+                    ? "size-1.5 rounded-full bg-warning"
-+                    : "size-1.5 rounded-full bg-success"
++                computeTone === "error"
++                  ? "size-2 shrink-0 rounded-full bg-error"
++                  : computeTone === "warning"
++                    ? "size-2 shrink-0 rounded-full bg-warning"
++                    : "size-2 shrink-0 rounded-full bg-success"
 +              }
 +            />
-+            <span className="font-medium tabular-nums">
++            <span className="shrink-0 font-semibold whitespace-nowrap text-foreground/90 tabular-nums">
 +              {gt`${plural(
 +                { count: snapshot.cpuCount },
 +                {
@@ -190,12 +405,14 @@ index 36c2260c..c59c6189 100644
 -        />
 -        {storage !== null ? (
 +            {memPct !== null ? (
-+              <span className="text-muted-foreground/75 tabular-nums">
++              <span className="truncate text-muted-foreground tabular-nums">
 +                {`· ${gt({ context: "machine load row label" })`Memory`} ${memPct}%`}
 +              </span>
 +            ) : null}
 +          </div>
-+          <CpuSparkline points={sparkPoints} tone={cpuTone} />
++          <div className="shrink-0">
++            <CpuSparkline points={sparkPoints} tone={cpuTone} />
++          </div>
 +        </div>
 +
 +        <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
@@ -262,21 +479,12 @@ index 36c2260c..c59c6189 100644
 +          ) : null}
 +        </div>
 +
-+        {(storage !== null && storage.primary.usedPercent >= 85) || topAgents.length > 0 ? (
-+          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pt-0.5 text-3xs tabular-nums">
-+            {storage !== null && storage.primary.usedPercent >= 85 ? (
-+              <span
-+                className={
-+                  diskTone === "error" ? "text-error-foreground" : "text-warning-foreground"
-+                }
-+              >
-+                {`${gt`${{ free: formatBytes(storage.primary.freeBytes) }} free of ${{ total: formatBytes(storage.primary.totalBytes) }}`} (${storage.primary.usedPercent}%)`}
-+              </span>
-+            ) : null}
++        {topAgents.length > 0 ? (
++          <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-0.5 text-xs tabular-nums">
 +            {topAgents.map((agent, idx) => (
 +              <span
 +                key={agent.threadId ?? `${agent.agent}:${idx}`}
-+                className="rounded bg-secondary/70 px-1.5 py-0.5 text-muted-foreground"
++                className="rounded-md bg-secondary/75 px-2 py-0.5 text-muted-foreground"
 +              >
 +                {`${agent.agent} · ${formatBytes(agent.memoryBytes)}${agent.cpuCores !== null ? ` · ${agent.cpuCores.toFixed(1)}c` : ""}`}
 +              </span>
@@ -285,11 +493,31 @@ index 36c2260c..c59c6189 100644
          ) : null}
        </div>
      </ThreadDetailsSection>
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index d166c8cb..fe630db1 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -320,7 +320,10 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+           ) : null,
+           context:
+             visible.context && props.usage.contextWindow ? (
+-              <ThreadDetailsContext usage={props.usage.contextWindow} />
++              <ThreadDetailsContext
++                usage={props.usage.contextWindow}
++                stats={props.usage.tokenStats}
++              />
+             ) : null,
+           machineLoad: visible.machineLoad ? (
+             <ThreadDetailsMachineLoad environmentId={props.environmentId} />
 diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
-index 773b66a6..ab7e2be9 100644
+index 773b66a6..cd80e639 100644
 --- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
-@@ -3,42 +3,42 @@ import {
+@@ -1,44 +1,50 @@
++import { useAtomValue } from "@effect/atom-react";
++import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+ import {
+   AuthProvidersManageScope,
    type EnvironmentId,
    type ProviderInstanceId,
    type ServerProvider,
@@ -297,36 +525,35 @@ index 773b66a6..ab7e2be9 100644
    type ServerProviderUsageWindow,
    type UsageLimitSourceSnapshots,
  } from "@t3tools/contracts";
-+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
  import {
 +  collectHttpQuotaSources,
 +  collectLimitAccounts,
 +  collectLimitPools,
 +  displayLimitWindows,
-+  type LimitAccount,
    type LimitPace,
--  type LimitPoolWindow,
 +  type LimitPool,
+   type LimitPoolWindow,
++  type LimitPresentations,
    paceOf,
    paceRemainingPercent,
    remainingPercent,
--  usageLimitDisplayPercent,
-+  sortUsageWindows,
+   usageLimitDisplayPercent,
  } from "@t3tools/shared/usageLimits";
 -import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 +import { formatDuration } from "@t3tools/shared/usageLimitsCopy";
  import { Link } from "@tanstack/react-router";
  import { msg, useGT, useLocale, useMessages } from "gt-react";
++import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
  import { useId, useState, type ReactNode } from "react";
  
--import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
-+import { usePrimarySettings } from "../../hooks/useSettings";
+ import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
  import { useNowMinute } from "../../hooks/useNowMinute";
 -import { useEnvironmentScope } from "../../state/session";
 -import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
  import { useFormattingLocale } from "../../i18n/I18nProvider";
  import { formatContextWindowTokens } from "../../lib/contextWindow";
  import { cn } from "../../lib/utils";
++import { environmentPresentations } from "../../state/presentation";
 +import { useEnvironmentScope } from "../../state/session";
  import { formatUpcomingTimestamp } from "../../timestampFormat";
 +import { providerClients } from "../settings/providerDriverMeta";
@@ -342,19 +569,17 @@ index 773b66a6..ab7e2be9 100644
 -  resolveThreadDetailsLimits,
 -  resolveThreadHttpQuotas,
 -} from "./ThreadDetailsUsage.logic";
++import { nextPoolReset, poolSources } from "./ThreadDetailsUsage.logic";
++import type { TokenStatsView } from "./tokenStats";
  
  const PACE_LABEL: Record<LimitPace, string> = {
    ahead: msg("Ahead of pace"),
-@@ -46,6 +46,8 @@ const PACE_LABEL: Record<LimitPace, string> = {
-   under: msg("Under pace"),
- };
- 
-+const DAY_MS = 24 * 60 * 60 * 1_000;
-+
- export interface ThreadDetailsUsageInput {
-   readonly providerInstanceId: ProviderInstanceId | null;
-   readonly model: string | null;
-@@ -56,26 +58,207 @@ export interface ThreadDetailsUsageInput {
+@@ -52,30 +58,197 @@ export interface ThreadDetailsUsageInput {
+   readonly providers: readonly ServerProvider[];
+   readonly sources: UsageLimitSourceSnapshots;
+   readonly contextWindow: ContextWindowSnapshot | null;
++  readonly tokenStats?: TokenStatsView;
+ }
  
  export type UsageTone = "error" | "warning" | null;
  
@@ -362,7 +587,7 @@ index 773b66a6..ab7e2be9 100644
 +function limitTone(left: number, pace: LimitPace | null = null): UsageTone {
    if (left <= 10) return "error";
 -  if (left <= 20) return "warning";
-+  if (left <= 22 || (pace === "ahead" && left <= 45)) return "warning";
++  if (left <= 20 || (pace === "ahead" && left <= 35)) return "warning";
    return null;
  }
  
@@ -379,136 +604,118 @@ index 773b66a6..ab7e2be9 100644
 +    .replace(/\s+and\s+/gi, " / ");
 +}
 +
-+function shortWindowTag(window: Pick<ServerProviderUsageWindow, "kind" | "label">): string {
++const TIME_WINDOW_SUFFIX_RE =
++  /^(?:5-?hour|session|weekly|monthly|\d+\s*(?:h|hr|hour|d|day|w|week)s?)$/i;
++
++/** Strips noisy boilerplate auth labels ("Google account") and extracts clean tier names. */
++function cleanPlanBadge(raw: string | undefined | null): string | null {
++  const trimmed = raw?.trim();
++  if (!trimmed) return null;
++  if (/^(?:google|apple|github)\s+account$/i.test(trimmed)) return null;
++  if (/^(?:signed[\s-]in|authenticated|oauth|api[\s-]key|default)$/i.test(trimmed)) return null;
++  const tierMatch = /\b(Max(?:\s*\d+x)?|Pro|Plus|Team|Enterprise)\b/i.exec(trimmed);
++  if (tierMatch) {
++    const tier = tierMatch[1]!.replace(/\s+/g, " ");
++    return tier.charAt(0).toUpperCase() + tier.slice(1);
++  }
++  const shortened = trimmed
++    .replace(/^(?:ChatGPT|OpenAI|Claude|Anthropic|Google|Cursor)\s+/i, "")
++    .replace(/\s+Subscription.*$/i, "")
++    .replace(/\s+\$?\d+.*$/i, "")
++    .trim();
++  if (!shortened) return null;
++  return shortened.length > 9 ? `${shortened.slice(0, 8)}…` : shortened;
++}
++
++function splitBucketAndWindowLabel(
++  window: Pick<LimitPoolWindow, "kind" | "label">,
++  gt: ReturnType<typeof useGT>,
++): { readonly bucket: string; readonly rowLabel: string } {
 +  const separator = window.label.indexOf(" · ");
-+  const suffix = (separator > 0 ? window.label.slice(separator + 3) : window.label).trim();
-+  if (window.kind === "session" || /5-?hour|session/i.test(suffix)) return "5h";
-+  if (window.kind === "weekly" || /week/i.test(suffix)) return "7d";
-+  if (window.kind === "monthly" || /month/i.test(suffix)) return "30d";
-+  if (/other|api/i.test(suffix)) return "API";
-+  return suffix.length > 6 ? suffix.slice(0, 6) : suffix;
-+}
-+
-+function windowsSignature(windows: readonly ServerProviderUsageWindow[]): string {
-+  return windows
-+    .map((w) => `${w.id}:${Math.round(w.usedPercent)}:${w.resetsAt ?? ""}`)
-+    .sort()
-+    .join("|");
-+}
-+
-+/** Deduplicate hub accounts that mirror an already signed-in local instance with identical windows. */
-+function dedupePoolAccounts(accounts: readonly LimitAccount[]): readonly LimitAccount[] {
-+  if (accounts.length <= 1) return accounts;
-+  const nativeSigs = new Set(
-+    accounts
-+      .filter((a) => a.environments.length > 0 && a.limits.windows.length > 0)
-+      .map((a) => windowsSignature(a.limits.windows)),
-+  );
-+  return accounts.filter(
-+    (a) =>
-+      a.environments.length > 0 ||
-+      a.limits.windows.length === 0 ||
-+      !nativeSigs.has(windowsSignature(a.limits.windows)),
-+  );
-+}
-+
-+interface QuotaGaugeItem {
-+  readonly key: string;
-+  readonly tag: string;
-+  readonly window: ServerProviderUsageWindow;
-+}
-+
-+interface QuotaBucketRow {
-+  readonly key: string;
-+  readonly subTitle: string | null;
-+  readonly plan: string | null;
-+  readonly sourceLabel: string | null;
-+  readonly earliestResetAt: number | null;
-+  readonly earliestResetIso: string | null;
-+  readonly items: readonly QuotaGaugeItem[];
-+}
-+
-+function accountSubName(
-+  account: LimitAccount,
-+  familyName: string,
-+  totalAccounts: number,
-+  index: number,
-+): string {
-+  const custom = account.displayName?.trim() ?? "";
-+  if (custom) {
-+    const stripped = custom
-+      .replace(new RegExp(`^${familyName}\\s*[-·:]?\\s*`, "i"), "")
-+      .replace(/\s*\(CLIProxyAPI\)\s*/i, "")
-+      .trim();
-+    if (stripped && stripped.toLowerCase() !== familyName.toLowerCase()) return stripped;
-+  }
-+  if (totalAccounts <= 1) return "";
-+  if (account.email) {
-+    const local = account.email.split("@")[0]?.trim();
-+    if (local) return local.length > 14 ? `${local.slice(0, 13)}…` : local;
-+  }
-+  if (account.plan) return account.plan;
-+  if (account.sourceLabel) return account.sourceLabel;
-+  return `#${index + 1}`;
-+}
-+
-+function buildPoolBucketRows(
-+  pool: LimitPool,
-+  familyName: string,
-+  now: number,
-+): readonly QuotaBucketRow[] {
-+  const accounts = dedupePoolAccounts(pool.accounts);
-+  const rows: QuotaBucketRow[] = [];
-+
-+  accounts.forEach((account, accountIdx) => {
-+    const ordered = sortUsageWindows(account.driver, account.limits.windows);
-+    if (ordered.length === 0) return;
-+
-+    const groups = new Map<string, ServerProviderUsageWindow[]>();
-+    for (const win of ordered) {
-+      const sep = win.label.indexOf(" · ");
-+      const bucket = sep > 0 ? normalizeBucketName(win.label.slice(0, sep)) : "";
-+      const existing = groups.get(bucket);
-+      if (existing) existing.push(win);
-+      else groups.set(bucket, [win]);
++  if (separator > 0) {
++    const prefix = window.label.slice(0, separator).trim();
++    const suffix = window.label.slice(separator + 3).trim();
++    if (TIME_WINDOW_SUFFIX_RE.test(suffix)) {
++      const rowLabel =
++        window.kind === "session" || /5-?hour|session/i.test(suffix)
++          ? gt`Session`
++          : window.kind === "weekly" || /week/i.test(suffix)
++            ? gt`Weekly`
++            : suffix;
++      return { bucket: normalizeBucketName(prefix), rowLabel };
 +    }
++    return {
++      bucket: "",
++      rowLabel: window.label.length > 16 ? `${window.label.slice(0, 15)}…` : window.label,
++    };
++  }
++  const trimmed = window.label.trim();
++  const rowLabel =
++    window.kind === "session" || /5-?hour|session/i.test(trimmed)
++      ? gt`Session`
++      : window.kind === "weekly" || /^week(?:ly)?$/i.test(trimmed)
++        ? gt`Weekly`
++        : trimmed.length > 16
++          ? `${trimmed.slice(0, 15)}…`
++          : trimmed;
++  return { bucket: "", rowLabel };
++}
 +
-+    const acctName = accountSubName(account, familyName, accounts.length, accountIdx);
-+    for (const [bucket, bucketWindows] of groups) {
-+      const parts = [acctName, bucket].filter((part) => part.length > 0);
-+      const subTitle = parts.length > 0 ? parts.join(" · ") : null;
++interface PooledBucketGroup {
++  readonly key: string;
++  readonly bucketTitle: string | null;
++  readonly nextResetAt: number | null;
++  readonly nextRestoresPercent: number | null;
++  readonly isUntouched: boolean;
++  readonly windows: readonly LimitPoolWindow[];
++}
 +
-+      let earliestResetAt: number | null = null;
-+      let earliestResetIso: string | null = null;
-+      for (const win of bucketWindows) {
-+        if (!win.resetsAt) continue;
-+        const parsed = Date.parse(win.resetsAt);
-+        if (parsed > now && (earliestResetAt === null || parsed < earliestResetAt)) {
-+          earliestResetAt = parsed;
-+          earliestResetIso = win.resetsAt;
-+        }
++function groupPooledWindows(pool: LimitPool, now: number): readonly PooledBucketGroup[] {
++  const ordered = displayLimitWindows(pool);
++  if (ordered.length === 0) return [];
++
++  const byBucket = new Map<string, LimitPoolWindow[]>();
++  for (const win of ordered) {
++    const sep = win.label.indexOf(" · ");
++    const suffix = sep > 0 ? win.label.slice(sep + 3).trim() : "";
++    const bucket =
++      sep > 0 && TIME_WINDOW_SUFFIX_RE.test(suffix)
++        ? normalizeBucketName(win.label.slice(0, sep))
++        : "";
++    const existing = byBucket.get(bucket);
++    if (existing) existing.push(win);
++    else byBucket.set(bucket, [win]);
++  }
++
++  const groups: PooledBucketGroup[] = [];
++  for (const [bucket, bucketWindows] of byBucket) {
++    let nextResetAt: number | null = null;
++    let nextRestoresPercent: number | null = null;
++
++    for (const win of bucketWindows) {
++      const next = nextPoolReset(win, now);
++      if (next && next.at > now && (nextResetAt === null || next.at < nextResetAt)) {
++        nextResetAt = next.at;
++        nextRestoresPercent = win.members.length > 1 ? next.restoresPercent : null;
 +      }
-+
-+      rows.push({
-+        key: `${account.key}:${bucket}`,
-+        subTitle,
-+        plan: account.plan?.trim() || null,
-+        sourceLabel: account.sourceLabel,
-+        earliestResetAt,
-+        earliestResetIso,
-+        items: bucketWindows.map((win) => ({
-+          key: `${account.key}:${win.id}`,
-+          tag: shortWindowTag(win),
-+          window: win,
-+        })),
-+      });
 +    }
-+  });
 +
-+  return rows;
++    const isUntouched = bucketWindows.every((win) => Math.round(win.remainingPercent) >= 100);
++
++    groups.push({
++      key: `${pool.driver}:${bucket}`,
++      bucketTitle: bucket.length > 0 ? bucket : null,
++      nextResetAt,
++      nextRestoresPercent,
++      isUntouched,
++      windows: bucketWindows,
++    });
++  }
++
++  return groups;
 +}
 +
-+/** Unified all-providers quota matrix: zero chips, every active pool & model bucket visible at once. */
++/** Unified all-providers pooled quota matrix — 1:1 identical math with the /usage page. */
  export function ThreadDetailsUsage({
    environmentId,
    providerInstanceId,
@@ -516,7 +723,7 @@ index 773b66a6..ab7e2be9 100644
    providers,
    sources,
 -}: Omit<ThreadDetailsUsageInput, "contextWindow"> & { readonly environmentId: EnvironmentId }) {
-+}: Omit<ThreadDetailsUsageInput, "contextWindow" | "model"> & {
++}: Omit<ThreadDetailsUsageInput, "contextWindow" | "tokenStats" | "model"> & {
 +  readonly environmentId: EnvironmentId;
 +  readonly model?: string | null;
 +}) {
@@ -526,20 +733,23 @@ index 773b66a6..ab7e2be9 100644
 -  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
 -  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
 -  if (!resolved && quotas.length === 0) return null;
++  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
++  const globalPresentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
 +
-+  const presentations = new Map([
-+    [
-+      environmentId,
-+      {
-+        entry: { target: { label: "" } },
-+        serverConfig: { providers, usageLimitSources: sources },
-+      },
-+    ],
-+  ]);
++  const mergedPresentations = new Map<
++    EnvironmentId,
++    LimitPresentations extends ReadonlyMap<EnvironmentId, infer V> ? V : never
++  >(globalPresentations);
++  if (!mergedPresentations.has(environmentId)) {
++    mergedPresentations.set(environmentId, {
++      entry: { target: { label: "" } },
++      serverConfig: { providers, usageLimitSources: sources },
++    });
++  }
 +
-+  const accounts = collectLimitAccounts(presentations);
++  const accounts = collectLimitAccounts(mergedPresentations);
 +  const rawPools = collectLimitPools(accounts, now);
-+  const httpSources = collectHttpQuotaSources(presentations);
++  const httpSources = collectHttpQuotaSources(mergedPresentations);
 +
 +  const activeProvider = providers.find((entry) => entry.instanceId === providerInstanceId);
 +  const activeDriver = activeProvider?.driver ?? null;
@@ -570,7 +780,7 @@ index 773b66a6..ab7e2be9 100644
  
    return (
      <ThreadDetailsSection
-@@ -84,53 +267,303 @@ export function ThreadDetailsUsage({
+@@ -84,53 +257,402 @@ export function ThreadDetailsUsage({
        showHeading={false}
        data-thread-details-compact-rows
      >
@@ -578,13 +788,14 @@ index 773b66a6..ab7e2be9 100644
 -        {resolved?.kind === "pool" ? (
 -          resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
 -        ) : resolved?.limits.needsUsageAccess && providerInstanceId !== null ? (
-+      <div className="flex flex-col gap-2.5 px-1.5 py-0.5">
++      <div className="flex flex-col gap-3 py-0.5">
 +        {pools.map((pool, idx) => (
 +          <PoolMatrixBlock
 +            key={pool.driver}
 +            pool={pool}
 +            isActive={pool.driver === activeDriver}
 +            separated={idx > 0}
++            showUsed={showUsed}
 +            now={now}
 +          />
 +        ))}
@@ -595,6 +806,7 @@ index 773b66a6..ab7e2be9 100644
 +            label={acct.label}
 +            windows={acct.windows}
 +            separated={pools.length > 0 || idx > 0}
++            showUsed={showUsed}
 +            now={now}
 +          />
 +        ))}
@@ -627,174 +839,14 @@ index 773b66a6..ab7e2be9 100644
 +  pool,
 +  isActive,
 +  separated,
-+  now,
-+}: {
-+  readonly pool: LimitPool;
-+  readonly isActive: boolean;
-+  readonly separated: boolean;
-+  readonly now: number;
-+}) {
-+  const m = useMessages();
-+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
-+  const familyName = driverFamilyName(pool.driver);
-+  const rows = buildPoolBucketRows(pool, familyName, now);
-+  if (rows.length === 0) return null;
-+
-+  const uniqueAccounts = dedupePoolAccounts(pool.accounts);
-+  const singleInlineRow = rows.length === 1 && rows[0]!.subTitle === null ? rows[0]! : null;
-+  const poolPrimary = uniqueAccounts.length > 1 ? displayLimitWindows(pool)[0] : undefined;
-+  const poolUsed = poolPrimary ? Math.round(100 - poolPrimary.remainingPercent) : null;
-+
-+  const formatReset = (at: number | null, iso: string | null) => {
-+    if (at === null || iso === null || at <= now) return null;
-+    const delta = at - now;
-+    return delta <= DAY_MS
-+      ? formatDuration(delta, m)
-+      : formatUpcomingTimestamp(iso, timestampFormat, now, undefined, m);
-+  };
-+
-+  const headerReset = singleInlineRow
-+    ? formatReset(singleInlineRow.earliestResetAt, singleInlineRow.earliestResetIso)
-+    : null;
-+
-+  return (
-+    <div className={cn("flex flex-col gap-1.5", separated && "border-t border-border/45 pt-2")}>
-+      <div className="flex items-center justify-between gap-2 px-1">
-+        <div className="flex min-w-0 items-center gap-1.5">
-+          <ProviderInstanceIcon
-+            driverKind={pool.driver}
-+            displayName={familyName}
-+            accentColor={uniqueAccounts.length === 1 ? uniqueAccounts[0]?.accentColor : undefined}
-+            size="compact"
-+            iconClassName="size-3.5"
-+          />
-+          <span className="truncate text-xs font-semibold tracking-tight text-foreground">
-+            {familyName}
-+          </span>
-+          {isActive ? (
-+            <span className="size-1.5 shrink-0 rounded-full bg-success" aria-hidden />
-+          ) : null}
-+          {uniqueAccounts.length > 1 ? (
-+            <span className="shrink-0 rounded bg-secondary/80 px-1.5 py-px text-3xs font-medium text-muted-foreground tabular-nums">
-+              {poolUsed !== null
-+                ? `×${uniqueAccounts.length} · ${poolUsed}%`
-+                : `×${uniqueAccounts.length}`}
-+            </span>
-+          ) : singleInlineRow?.plan ? (
-+            <span className="truncate rounded bg-secondary/70 px-1.5 py-px text-3xs font-medium text-muted-foreground">
-+              {singleInlineRow.plan}
-+            </span>
-+          ) : null}
-+        </div>
-+
-+        {headerReset ? (
-+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-+            {`↻ ${headerReset}`}
-+          </span>
-+        ) : null}
-+      </div>
-+
-+      <div className="flex flex-col gap-1.5">
-+        {rows.map((row) => {
-+          const rowReset =
-+            row.subTitle !== null ? formatReset(row.earliestResetAt, row.earliestResetIso) : null;
-+          return (
-+            <div key={row.key} className="flex flex-col gap-0.5 px-1">
-+              {row.subTitle !== null ? (
-+                <div className="flex items-center justify-between gap-2">
-+                  <div className="flex min-w-0 items-center gap-1.5">
-+                    <span className="truncate text-2xs font-medium text-foreground/80">
-+                      {row.subTitle}
-+                    </span>
-+                    {row.plan ? (
-+                      <span className="shrink-0 text-3xs text-muted-foreground/80">{row.plan}</span>
-+                    ) : null}
-+                  </div>
-+                  {rowReset ? (
-+                    <span className="shrink-0 text-3xs text-muted-foreground tabular-nums">
-+                      {`↻ ${rowReset}`}
-+                    </span>
-+                  ) : null}
-+                </div>
-+              ) : null}
-+
-+              <div
-+                className={cn(
-+                  "grid gap-x-2.5 gap-y-1",
-+                  row.items.length === 1 ? "grid-cols-1" : "grid-cols-2",
-+                )}
-+              >
-+                {row.items.map((item) => (
-+                  <CompactWindowGauge
-+                    key={item.key}
-+                    tag={item.tag}
-+                    contextTitle={row.subTitle ? `${familyName} · ${row.subTitle}` : familyName}
-+                    plan={row.plan}
-+                    sourceLabel={row.sourceLabel}
-+                    window={item.window}
-+                    now={now}
-+                  />
-+                ))}
-+              </div>
-+            </div>
-+          );
-+        })}
-+      </div>
-+    </div>
-+  );
-+}
-+
-+function HttpQuotaBlock({
-+  label,
-+  windows,
-+  separated,
++  showUsed,
    now,
  }: {
 -  readonly limits: ServerProviderUsageLimits;
-+  readonly label: string;
-+  readonly windows: readonly ServerProviderUsageWindow[];
++  readonly pool: LimitPool;
++  readonly isActive: boolean;
 +  readonly separated: boolean;
-+  readonly now: number;
-+}) {
-+  if (windows.length === 0) return null;
-+  return (
-+    <div className={cn("flex flex-col gap-1 px-1", separated && "border-t border-border/45 pt-2")}>
-+      <span className="truncate text-xs font-semibold text-foreground">{label}</span>
-+      <div
-+        className={cn(
-+          "grid gap-x-2.5 gap-y-1",
-+          windows.length === 1 ? "grid-cols-1" : "grid-cols-2",
-+        )}
-+      >
-+        {windows.map((win) => (
-+          <CompactWindowGauge
-+            key={win.id}
-+            tag={shortWindowTag(win)}
-+            contextTitle={label}
-+            plan={null}
-+            sourceLabel={null}
-+            window={win}
-+            now={now}
-+          />
-+        ))}
-+      </div>
-+    </div>
-+  );
-+}
-+
-+function CompactWindowGauge({
-+  tag,
-+  contextTitle,
-+  plan,
-+  sourceLabel,
-+  window,
-+  now,
-+}: {
-+  readonly tag: string;
-+  readonly contextTitle: string;
-+  readonly plan: string | null;
-+  readonly sourceLabel: string | null;
-+  readonly window: ServerProviderUsageWindow;
++  readonly showUsed: boolean;
    readonly now: number;
  }) {
    const gt = useGT();
@@ -814,13 +866,313 @@ index 773b66a6..ab7e2be9 100644
 -    );
 -  }
 -  return limits.windows.map((window) => <LimitRow key={window.id} window={window} now={now} />);
++  const [collapsed, setCollapsed] = useState(false);
++  const [expandedIdleKeys, setExpandedIdleKeys] = useState<ReadonlySet<string>>(() => new Set());
++  const familyName = driverFamilyName(pool.driver);
++  const groups = groupPooledWindows(pool, now);
++  if (groups.length === 0) return null;
++
++  const accountCount = pool.accounts.length;
++  const singlePlan = accountCount === 1 ? cleanPlanBadge(pool.accounts[0]?.plan) : null;
++  const singleGroup = groups.length === 1 && groups[0]!.bucketTitle === null ? groups[0]! : null;
++  const primaryWin = groups[0]?.windows[0];
++  const primaryDisplayPct = primaryWin
++    ? usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed)
++    : null;
++
++  const formatResetBadge = (at: number | null, restoresPct: number | null) => {
++    if (at === null || at <= now) return null;
++    const dur = formatDuration(at - now, m);
++    return restoresPct !== null && restoresPct > 0 ? `+${restoresPct}% · ${dur}` : dur;
++  };
++
++  const headerReset = singleGroup
++    ? formatResetBadge(singleGroup.nextResetAt, singleGroup.nextRestoresPercent)
++    : null;
++
++  const toggleIdleGroup = (key: string) => {
++    setExpandedIdleKeys((prev) => {
++      const next = new Set(prev);
++      if (next.has(key)) next.delete(key);
++      else next.add(key);
++      return next;
++    });
++  };
++
++  return (
++    <div className={cn("flex flex-col gap-1.5", separated && "border-t border-border/55 pt-2.5")}>
++      <button
++        type="button"
++        onClick={() => setCollapsed((prev) => !prev)}
++        className="group/pool flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-start outline-none transition-colors hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.06]"
++      >
++        <div className="flex min-w-0 items-center gap-2">
++          <ProviderInstanceIcon
++            driverKind={pool.driver}
++            displayName={familyName}
++            accentColor={accountCount === 1 ? pool.accounts[0]?.accentColor : undefined}
++            size="compact"
++            iconClassName="size-4"
++          />
++          <span className="shrink-0 text-sm font-semibold tracking-tight text-foreground">
++            {familyName}
++          </span>
++          {isActive ? (
++            <span className="size-2 shrink-0 rounded-full bg-success" aria-hidden />
++          ) : null}
++          {accountCount > 1 ? (
++            <span className="shrink-0 rounded-md bg-secondary/80 px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
++              {`×${accountCount}`}
++            </span>
++          ) : singlePlan ? (
++            <span className="truncate rounded-md bg-secondary/75 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
++              {singlePlan}
++            </span>
++          ) : null}
++        </div>
++
++        <div className="flex shrink-0 items-center gap-1.5">
++          {collapsed && primaryDisplayPct !== null ? (
++            <span className="text-xs font-semibold text-muted-foreground tabular-nums">
++              {`${primaryDisplayPct}%`}
++            </span>
++          ) : headerReset ? (
++            <span className="text-xs text-muted-foreground tabular-nums">{`↻ ${headerReset}`}</span>
++          ) : null}
++          <ChevronDownIcon
++            aria-hidden
++            className={cn(
++              "size-3.5 text-muted-foreground/60 opacity-0 transition-all group-hover/pool:opacity-100",
++              collapsed && "-rotate-90 opacity-100",
++            )}
++          />
++        </div>
++      </button>
++
++      {!collapsed ? (
++        <div className="flex flex-col gap-2">
++          {groups.map((group) => {
++            const groupReset =
++              group.bucketTitle !== null
++                ? formatResetBadge(group.nextResetAt, group.nextRestoresPercent)
++                : null;
++            const collapseIdle =
++              group.isUntouched &&
++              groups.length > 1 &&
++              group.bucketTitle !== null &&
++              !expandedIdleKeys.has(group.key);
++
++            if (collapseIdle) {
++              const idlePct = usageLimitDisplayPercent(100, showUsed);
++              return (
++                <button
++                  key={group.key}
++                  type="button"
++                  onClick={() => toggleIdleGroup(group.key)}
++                  className="flex h-7 items-center justify-between gap-2 rounded-lg px-2.5 text-xs text-muted-foreground outline-none transition-colors hover:bg-black/[0.035] hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.06]"
++                >
++                  <span className="flex min-w-0 items-center gap-1.5 truncate">
++                    <ChevronRightIcon
++                      className="size-3.5 shrink-0 text-muted-foreground/70"
++                      aria-hidden
++                    />
++                    <span className="truncate font-medium">{group.bucketTitle}</span>
++                  </span>
++                  <span className="shrink-0 font-semibold tabular-nums">{`${idlePct}%`}</span>
++                </button>
++              );
++            }
++
++            return (
++              <div key={group.key} className="flex flex-col gap-0.5">
++                {group.bucketTitle !== null ? (
++                  <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
++                    <div className="flex min-w-0 items-center gap-1.5">
++                      {group.isUntouched && groups.length > 1 ? (
++                        <button
++                          type="button"
++                          onClick={() => toggleIdleGroup(group.key)}
++                          className="flex min-w-0 items-center gap-1 rounded text-xs font-medium text-foreground/90 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
++                        >
++                          <ChevronDownIcon
++                            className="size-3.5 shrink-0 text-muted-foreground"
++                            aria-hidden
++                          />
++                          <span className="truncate">{group.bucketTitle}</span>
++                        </button>
++                      ) : (
++                        <span className="truncate text-xs font-medium text-foreground/90">
++                          {group.bucketTitle}
++                        </span>
++                      )}
++                    </div>
++                    {groupReset ? (
++                      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
++                        {`↻ ${groupReset}`}
++                      </span>
++                    ) : null}
++                  </div>
++                ) : null}
++
++                <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++                  {group.windows.map((win) => (
++                    <PooledWindowRow
++                      key={`${group.key}:${win.id}`}
++                      label={splitBucketAndWindowLabel(win, gt).rowLabel}
++                      window={win}
++                      showUsed={showUsed}
++                      now={now}
++                    />
++                  ))}
++                </div>
++              </div>
++            );
++          })}
++        </div>
++      ) : null}
++    </div>
++  );
++}
++
++function PooledWindowRow({
++  label,
++  window,
++  showUsed,
++  now,
++}: {
++  readonly label: string;
++  readonly window: LimitPoolWindow;
++  readonly showUsed: boolean;
++  readonly now: number;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
++  const left = window.remainingPercent;
++  const displayed = usageLimitDisplayPercent(left, showUsed);
++  const accounts = window.members.length;
++  const from = poolSources(window);
++  const sourceLabels = [...from.hubs, ...(from.signedIn ? [gt`Signed-in accounts`] : [])];
++  const next = nextPoolReset(window, now);
++  const resetsAt = next?.member.window.resetsAt;
++  const reset =
++    next && resetsAt
++      ? {
++          duration: formatDuration(next.at - now, m),
++          time: formatUpcomingTimestamp(resetsAt, timestampFormat, now, undefined, m),
++        }
++      : null;
++
++  const memberBreakdown =
++    accounts > 1
++      ? window.members
++          .map(
++            (member) => `${usageLimitDisplayPercent(remainingPercent(member.window), showUsed)}%`,
++          )
++          .join(" · ")
++      : null;
++
++  const details = [
++    memberBreakdown ? `×${accounts}: ${memberBreakdown}` : null,
++    window.pace ? m(PACE_LABEL[window.pace]) : null,
++    next && reset
++      ? accounts > 1
++        ? gt`+${{ percent: next.restoresPercent }}% in ${{ duration: reset.duration }} · ${{ time: reset.time }}`
++        : gt`Resets in ${{ duration: reset.duration }} · ${{ time: reset.time }}`
++      : null,
++    sourceLabels.length > 0 ? gt`From ${{ sources: sourceLabels.join(", ") }}` : null,
++  ].filter((detail): detail is string => detail !== null);
++
++  return (
++    <UsageRow
++      label={label}
++      fill={displayed}
++      tone={limitTone(left, window.pace)}
++      tick={
++        window.paceRemainingPercent === null
++          ? null
++          : usageLimitDisplayPercent(window.paceRemainingPercent, showUsed)
++      }
++      value={`${displayed}%`}
++      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
++      description={details}
++      opensUsage
++      tooltip={
++        <>
++          <span className="font-medium text-foreground">
++            {showUsed
++              ? accounts > 1
++                ? gt`${{ label: window.label }}: ${{ used: displayed }}% used across ${{ accounts }} accounts`
++                : gt`${{ label: window.label }}: ${{ used: displayed }}% used`
++              : accounts > 1
++                ? gt`${{ label: window.label }}: ${{ left }}% left across ${{ accounts }} accounts`
++                : gt`${{ label: window.label }}: ${{ left }}% left`}
++          </span>
++          {details.map((detail) => (
++            <span key={detail} className="text-muted-foreground">
++              {detail}
++            </span>
++          ))}
++        </>
++      }
++    />
++  );
++}
++
++function HttpQuotaBlock({
++  label,
++  windows,
++  separated,
++  showUsed,
++  now,
++}: {
++  readonly label: string;
++  readonly windows: readonly ServerProviderUsageWindow[];
++  readonly separated: boolean;
++  readonly showUsed: boolean;
++  readonly now: number;
++}) {
++  const gt = useGT();
++  if (windows.length === 0) return null;
++  return (
++    <div className={cn("flex flex-col gap-1", separated && "border-t border-border/55 pt-2.5")}>
++      <span className="truncate px-2.5 text-sm font-semibold text-foreground">{label}</span>
++      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++        {windows.map((win) => (
++          <HttpWindowRow
++            key={win.id}
++            label={splitBucketAndWindowLabel(win, gt).rowLabel}
++            contextTitle={label}
++            window={win}
++            showUsed={showUsed}
++            now={now}
++          />
++        ))}
++      </div>
++    </div>
++  );
++}
++
++function HttpWindowRow({
++  label,
++  contextTitle,
++  window,
++  showUsed,
++  now,
++}: {
++  readonly label: string;
++  readonly contextTitle: string;
++  readonly window: ServerProviderUsageWindow;
++  readonly showUsed: boolean;
++  readonly now: number;
++}) {
++  const gt = useGT();
++  const m = useMessages();
 +  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
 +  const left = remainingPercent(window);
-+  const used = Math.round(Math.max(0, Math.min(100, 100 - left)));
++  const displayed = usageLimitDisplayPercent(left, showUsed);
 +  const pace = paceOf(window, now);
 +  const timeLeft = paceRemainingPercent(window, now);
-+  const elapsedTick =
-+    timeLeft === null ? null : Math.round(Math.max(0, Math.min(100, 100 - timeLeft)));
 +  const tone = limitTone(left, pace);
 +  const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
 +
@@ -831,81 +1183,38 @@ index 773b66a6..ab7e2be9 100644
 +    window.resetsAt && resetsAt > now
 +      ? gt`Resets in ${{ duration: formatDuration(resetsAt - now, m) }} · ${{ time: formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m) }}`
 +      : null,
-+    plan ? `${plan}${sourceLabel ? ` · ${sourceLabel}` : ""}` : sourceLabel,
 +  ].filter((item): item is string => Boolean(item));
 +
 +  return (
-+    <Tooltip>
-+      <TooltipTrigger
-+        render={
-+          <Link
-+            to="/usage"
-+            aria-label={`${contextTitle} ${window.label}: ${used}%`}
-+            className="group flex h-5 min-w-0 items-center gap-1.5 rounded-md px-1 -mx-1 outline-none transition-colors hover:bg-black/[0.04] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08]"
-+          />
-+        }
-+      >
-+        <span className="w-4 shrink-0 text-2xs font-medium text-muted-foreground group-hover:text-foreground">
-+          {tag}
-+        </span>
-+
-+        <span className="relative h-1.5 min-w-6 flex-1 rounded-full bg-muted-foreground/20 dark:bg-white/12">
-+          {used > 0 ? (
-+            <span
-+              className={cn(
-+                "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
-+                tone === "error"
-+                  ? "bg-error"
-+                  : tone === "warning"
-+                    ? "bg-warning"
-+                    : "bg-foreground/85",
-+              )}
-+              style={{ width: `max(${used}%, 4px)` }}
-+            />
-+          ) : null}
-+          {elapsedTick !== null ? (
-+            <span
-+              aria-hidden
-+              className="absolute -top-[2.5px] h-[11px] w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
-+              style={{ left: `clamp(1px, ${elapsedTick}%, calc(100% - 1px))` }}
-+            />
-+          ) : null}
-+        </span>
-+
-+        <span
-+          className={cn(
-+            "w-7 shrink-0 text-end text-2xs font-semibold tabular-nums",
-+            tone === "error"
-+              ? "text-error-foreground"
-+              : tone === "warning"
-+                ? "text-warning-foreground"
-+                : used === 0
-+                  ? "text-muted-foreground/65"
-+                  : "text-foreground/90",
-+          )}
-+        >
-+          {`${used}%`}
-+        </span>
-+      </TooltipTrigger>
-+      <TooltipPopup side="left" sideOffset={16}>
-+        <div className="flex flex-col gap-0.5">
++    <UsageRow
++      label={label}
++      fill={displayed}
++      tone={tone}
++      tick={timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)}
++      value={`${displayed}%`}
++      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
++      description={details}
++      opensUsage
++      tooltip={
++        <>
 +          <span className="font-medium text-foreground">
-+            {`${gt`${{ label: `${contextTitle} · ${tag}` }}: ${{ used }}% used`} (${gt`${{ left }}% left`})`}
++            {showUsed
++              ? gt`${{ label: `${contextTitle} · ${label}` }}: ${{ used: displayed }}% used`
++              : gt`${{ label: `${contextTitle} · ${label}` }}: ${{ left }}% left`}
 +          </span>
 +          {details.map((detail) => (
 +            <span key={detail} className="text-muted-foreground">
 +              {detail}
 +            </span>
 +          ))}
-+          <span className="text-muted-foreground">{gt`Open usage`}</span>
-+        </div>
-+      </TooltipPopup>
-+    </Tooltip>
++        </>
++      }
++    />
 +  );
  }
  
  /** Limits that need T3 to read the agent's sign-in, which the user has not allowed yet. */
-@@ -148,21 +581,18 @@ function UsageAccessRow({
+@@ -148,21 +670,18 @@ function UsageAccessRow({
    const canAnswer = useEnvironmentScope(environmentId, AuthProvidersManageScope);
    const provider = providers.find((entry) => entry.instanceId === instanceId);
    if (provider === undefined) return null;
@@ -925,7 +1234,7 @@ index 773b66a6..ab7e2be9 100644
 -            <span className="text-muted-foreground">{gt`Unavailable`}</span>
 -          )}
 -        </span>
-+      <div className="flex h-6 items-center justify-between gap-2 px-1 text-xs">
++      <div className="flex h-7 items-center justify-between gap-2 px-2.5 text-xs">
 +        <span className="truncate text-muted-foreground">{label}</span>
 +        {canAnswer ? (
 +          <Button size="micro" variant="outline" onClick={() => setOpen(true)}>
@@ -937,77 +1246,50 @@ index 773b66a6..ab7e2be9 100644
        </div>
        {open ? (
          <UsageAccessDialog
-@@ -181,7 +611,7 @@ function UsageAccessRow({
+@@ -181,8 +700,14 @@ function UsageAccessRow({
    );
  }
  
 -/** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-+/** The thread's context window plus live session telemetry (cache hit %, tok/s, output, tools, cost). */
- export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
++/** The thread's context window plus live prompt-cache hit % and output generation speed. */
++export function ThreadDetailsContext({
++  usage,
++  stats,
++}: {
++  readonly usage: ContextWindowSnapshot;
++  readonly stats?: TokenStatsView | undefined;
++}) {
    const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
    const used =
-@@ -198,6 +628,72 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+     maxTokens !== null && usage.usedPercentage !== null
+@@ -198,6 +723,37 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
    const locale = useLocale();
    const formattingLocale = useFormattingLocale();
    const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
 +
-+  const cacheHitPct =
++  const fallbackCachePct =
 +    usage.lastInputTokens != null &&
 +    usage.lastInputTokens > 0 &&
 +    usage.lastCachedInputTokens != null
-+      ? Math.round((usage.lastCachedInputTokens / usage.lastInputTokens) * 100)
++      ? (usage.lastCachedInputTokens / usage.lastInputTokens) * 100
 +      : usage.inputTokens != null && usage.inputTokens > 0 && usage.cachedInputTokens != null
-+        ? Math.round((usage.cachedInputTokens / usage.inputTokens) * 100)
++        ? (usage.cachedInputTokens / usage.inputTokens) * 100
 +        : null;
 +
-+  const tokPerSec =
++  const rawCachePct = stats?.cacheHitPercent ?? fallbackCachePct;
++  const cachePct =
++    rawCachePct !== null ? Math.round(Math.max(0, Math.min(100, rawCachePct))) : null;
++
++  const fallbackSpeed =
 +    usage.outputTokens != null &&
 +    usage.outputTokens > 0 &&
 +    usage.durationMs != null &&
 +    usage.durationMs >= 500
-+      ? Math.round(usage.outputTokens / (usage.durationMs / 1_000))
++      ? usage.outputTokens / (usage.durationMs / 1_000)
 +      : null;
-+
-+  const microPills: Array<{
-+    readonly key: string;
-+    readonly text: string;
-+    readonly highlight?: boolean;
-+  }> = [];
-+  if (cacheHitPct !== null && cacheHitPct > 0) {
-+    microPills.push({
-+      key: "cache",
-+      text: gt`Cache ${{ pct: Math.min(100, cacheHitPct) }}%`,
-+      highlight: cacheHitPct >= 70,
-+    });
-+  }
-+  if (tokPerSec !== null && tokPerSec > 0) {
-+    microPills.push({ key: "speed", text: `${tokPerSec} tok/s` });
-+  }
-+  if (usage.outputTokens != null && usage.outputTokens > 0) {
-+    microPills.push({
-+      key: "out",
-+      text: gt`Out ${{ tokens: formatContextWindowTokens(usage.outputTokens, formattingLocale) }}`,
-+    });
-+  }
-+  if (usage.reasoningOutputTokens != null && usage.reasoningOutputTokens > 0) {
-+    microPills.push({
-+      key: "think",
-+      text: gt`Think ${{ tokens: formatContextWindowTokens(usage.reasoningOutputTokens, formattingLocale) }}`,
-+    });
-+  }
-+  if (usage.toolUses != null && usage.toolUses > 0) {
-+    microPills.push({ key: "tools", text: gt`Tools ${{ count: usage.toolUses }}` });
-+  }
-+  if (usage.cost != null && usage.cost.amount > 0) {
-+    const prefix = usage.cost.currency === "USD" ? "$" : `${usage.cost.currency} `;
-+    microPills.push({ key: "cost", text: `${prefix}${usage.cost.amount.toFixed(2)}` });
-+  }
-+  if (microPills.length < 2 && usage.remainingTokens != null && usage.remainingTokens > 0) {
-+    microPills.push({
-+      key: "free",
-+      text: gt`Free ${{ tokens: formatContextWindowTokens(usage.remainingTokens, formattingLocale) }}`,
-+    });
-+  }
++  const rawSpeed = stats?.tokensPerSecond ?? fallbackSpeed;
++  const speed = rawSpeed !== null && rawSpeed > 0 ? Math.round(rawSpeed) : null;
 +
 +  const valueText =
 +    maxTokens !== null
@@ -1019,95 +1301,35 @@ index 773b66a6..ab7e2be9 100644
    return (
      <ThreadDetailsSection
        headingId="thread-details-context-heading"
-@@ -205,164 +701,61 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+@@ -205,18 +761,14 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
        showHeading={false}
        data-thread-details-compact-rows
      >
 -      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
--        <UsageRow
--          label={gt({ context: "context window row label" })`Context`}
--          fill={used}
--          tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
--          tick={tick}
--          muted
++      <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-3 text-xs">
+         <UsageRow
+           label={gt({ context: "context window row label" })`Context`}
+           fill={used}
+           tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+           tick={tick}
+           muted
 -          value={
 -            maxTokens !== null
 -              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
 -              : usedTokens
 -          }
--          ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
--          tooltip={
--            <>
--              <span className="text-foreground">
--                {used !== null
--                  ? gt`Context: ${{ used }}% used`
--                  : gt`Context: ${{ usedTokens }} tokens used`}
--              </span>
--              {maxTokens !== null ? (
--                <span className="text-muted-foreground">
--                  {gt`${{ used: usage.usedTokens.toLocaleString(locale) }} of ${{ max: maxTokens.toLocaleString(locale) }} tokens`}
--                </span>
--              ) : null}
--              {threshold !== null && threshold > 0 ? (
--                <span className="text-muted-foreground">
--                  {formatContextWindowCompactionMessage(threshold, m)}
-+      <div className="flex flex-col gap-1">
-+        <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-2.5 text-xs">
-+          <UsageRow
-+            label={gt({ context: "context window row label" })`Context`}
-+            fill={used}
-+            tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
-+            tick={tick}
-+            muted
-+            value={valueText}
-+            ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
-+            tooltip={
-+              <>
-+                <span className="text-foreground">
-+                  {used !== null
-+                    ? gt`Context: ${{ used }}% used`
-+                    : gt`Context: ${{ usedTokens }} tokens used`}
-                 </span>
--              ) : null}
--            </>
--          }
--        />
-+                {maxTokens !== null ? (
-+                  <span className="text-muted-foreground">
-+                    {gt`${{ used: usage.usedTokens.toLocaleString(locale) }} of ${{ max: maxTokens.toLocaleString(locale) }} tokens`}
-+                  </span>
-+                ) : null}
-+                {threshold !== null && threshold > 0 ? (
-+                  <span className="text-muted-foreground">
-+                    {formatContextWindowCompactionMessage(threshold, m)}
-+                  </span>
-+                ) : null}
-+              </>
-+            }
-+          />
-+        </div>
-+
-+        {microPills.length > 0 ? (
-+          <div className="flex flex-wrap items-center gap-1 px-2.5 pb-0.5">
-+            {microPills.map((pill) => (
-+              <span
-+                key={pill.key}
-+                className={cn(
-+                  "rounded-md border px-1.5 py-0.5 text-3xs font-medium tabular-nums",
-+                  pill.highlight
-+                    ? "border-success/30 bg-success/10 text-success-foreground"
-+                    : "border-border/60 bg-secondary/55 text-muted-foreground",
-+                )}
-+              >
-+                {pill.text}
-+              </span>
-+            ))}
-+          </div>
-+        ) : null}
-       </div>
-     </ThreadDetailsSection>
-   );
- }
++          value={valueText}
+           ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
+           tooltip={
+             <>
+@@ -238,131 +790,41 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+             </>
+           }
+         />
+-      </div>
+-    </ThreadDetailsSection>
+-  );
+-}
  
 -function LimitRow({
 -  window,
@@ -1163,7 +1385,21 @@ index 773b66a6..ab7e2be9 100644
 -    />
 -  );
 -}
--
++        {cachePct !== null ? (
++          <UsageRow
++            label={gt({ context: "prompt cache hit rate row label" })`Cache`}
++            fill={cachePct}
++            tone={null}
++            muted
++            value={`${cachePct}%`}
++            tooltip={
++              <span className="text-foreground">
++                {gt`Share of the latest request's input read from the prompt cache`}
++              </span>
++            }
++          />
++        ) : null}
+ 
 -function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly now: number }) {
 -  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
 -  const gt = useGT();
@@ -1225,15 +1461,30 @@ index 773b66a6..ab7e2be9 100644
 -        </>
 -      }
 -    />
--  );
--}
--
++        {speed !== null ? (
++          <UsageRow
++            label={gt({ context: "model output speed row label" })`Speed`}
++            fill={null}
++            tone={null}
++            value={gt`${{ speed }} tok/s`}
++            tooltip={
++              <span className="text-foreground">
++                {gt`Output tokens per second over the last 5 model responses`}
++              </span>
++            }
++          />
++        ) : null}
++      </div>
++    </ThreadDetailsSection>
+   );
+ }
+ 
 -/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page. */
 +/** One label, gauge bar, and value row; hovering opens the details tooltip. */
  export function UsageRow({
    label,
    fill,
-@@ -376,14 +769,11 @@ export function UsageRow({
+@@ -376,14 +838,11 @@ export function UsageRow({
    opensUsage = false,
  }: {
    readonly label: string;
@@ -1248,12 +1499,26 @@ index 773b66a6..ab7e2be9 100644
    readonly description?: readonly string[];
    readonly tooltip: ReactNode;
    readonly muted?: boolean;
-@@ -412,26 +802,26 @@ export function UsageRow({
+@@ -395,7 +854,7 @@ export function UsageRow({
+     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
+     "aria-describedby": description.length > 0 ? descriptionId : undefined,
+     className: cn(
+-      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
++      "col-span-3 grid h-7 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+       opensUsage
+         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
+         : "cursor-default",
+@@ -408,30 +867,30 @@ export function UsageRow({
+           opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
+         }
+       >
+-        <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
++        <span className="max-w-32 truncate text-xs text-muted-foreground group-hover:text-foreground">
            {label}
          </span>
          {fill !== null ? (
 -          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
-+          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/12">
++          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/15">
              {fill > 0 ? (
                <span
                  className={cn(
@@ -1266,8 +1531,8 @@ index 773b66a6..ab7e2be9 100644
                        : muted
 -                        ? "bg-muted-foreground"
 -                        : "bg-foreground/80",
-+                        ? "bg-foreground/80"
-+                        : "bg-foreground/85",
++                        ? "bg-foreground/85"
++                        : "bg-foreground/90",
                  )}
 -                style={{ width: `max(${fill}%, 6px)` }}
 +                style={{ width: `max(${fill}%, 4px)` }}
@@ -1277,28 +1542,31 @@ index 773b66a6..ab7e2be9 100644
                <span
                  aria-hidden
 -                className="absolute -top-[3px] h-[9px] w-px -translate-x-1/2 bg-foreground/75"
-+                className="absolute -top-[2.5px] h-[11px] w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
++                className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/85"
                  style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
                />
              ) : null}
-@@ -439,7 +829,6 @@ export function UsageRow({
+@@ -439,16 +898,15 @@ export function UsageRow({
          ) : null}
          <span
            className={cn(
 -            // Text-only rows span the bar column so they never widen the shared value column.
-             "text-end font-medium whitespace-nowrap tabular-nums",
+-            "text-end font-medium whitespace-nowrap tabular-nums",
++            "text-end text-xs font-semibold whitespace-nowrap tabular-nums",
              fill === null && "col-span-2",
              tone === "error"
-@@ -448,7 +837,7 @@ export function UsageRow({
+               ? "text-error-foreground"
+               : tone === "warning"
                  ? "text-warning-foreground"
                  : fill === null
-                   ? "text-muted-foreground"
+-                  ? "text-muted-foreground"
 -                  : "text-foreground/80",
-+                  : "text-foreground/85",
++                  ? "text-foreground/85"
++                  : "text-foreground/90",
            )}
          >
            {value}
-@@ -459,7 +848,6 @@ export function UsageRow({
+@@ -459,7 +917,6 @@ export function UsageRow({
            </span>
          ) : null}
        </TooltipTrigger>
@@ -1426,3 +1694,930 @@ index 70a0db7a..4fe32666 100644
  ] as const;
  
  export type ThreadDetailsBlockId = (typeof THREAD_DETAILS_BLOCKS)[number]["id"];
+diff --git a/apps/web/src/components/chat/tokenStats.test.ts b/apps/web/src/components/chat/tokenStats.test.ts
+new file mode 100644
+index 00000000..378745a3
+--- /dev/null
++++ b/apps/web/src/components/chat/tokenStats.test.ts
+@@ -0,0 +1,198 @@
++import { describe, expect, it } from "vite-plus/test";
++
++import * as DateTime from "effect/DateTime";
++
++import {
++  EMPTY_TOKEN_STATS,
++  cacheHitPercent,
++  finalStepFor,
++  finalStepSeconds,
++  latestTurnTotals,
++  nextTokenStats,
++} from "./tokenStats";
++
++const start = {
++  inputTokens: 10_000,
++  cachedInputTokens: 9_000,
++  outputTokens: 1,
++  updatedAt: "2026-12-10T12:00:00.000Z",
++};
++const end = { ...start, outputTokens: 201, updatedAt: "2026-12-10T12:00:04.000Z" };
++const nextCall = {
++  ...end,
++  inputTokens: 10_500,
++  outputTokens: 1,
++  updatedAt: "2026-12-10T12:00:09.000Z",
++};
++
++// Start and end samples of four real Claude calls, recorded from a live thread.
++const recorded = [
++  [323985, "13:48:52.405", 6],
++  [323985, "13:48:58.068", 578],
++  [326068, "13:49:00.396", 34],
++  [326068, "13:49:04.535", 407],
++  [326693, "13:49:06.369", 34],
++  [326693, "13:49:08.623", 286],
++  [327147, "13:49:10.480", 31],
++  [327147, "13:49:10.836", 78],
++] as const;
++
++describe("nextTokenStats", () => {
++  it("measures output growth between a call's start and end samples", () => {
++    const afterStart = nextTokenStats(EMPTY_TOKEN_STATS, start);
++    const afterEnd = nextTokenStats(afterStart, end);
++    expect(afterEnd.tokensPerSecond).toBe(50);
++    // A new call's first sample keeps the last measured speed.
++    expect(nextTokenStats(afterEnd, nextCall).tokensPerSecond).toBe(50);
++  });
++
++  it("never invents a speed from one sample per call", () => {
++    const first = nextTokenStats(EMPTY_TOKEN_STATS, end);
++    expect(nextTokenStats(first, nextCall).tokensPerSecond).toBeNull();
++  });
++
++  it("keeps a tiny reply from swinging the speed", () => {
++    const stats = recorded.reduce(
++      (acc, [cached, time, outputTokens]) =>
++        nextTokenStats(acc, {
++          inputTokens: cached + 1000,
++          cachedInputTokens: cached,
++          outputTokens,
++          updatedAt: `2026-12-10T${time}Z`,
++        }),
++      EMPTY_TOKEN_STATS,
++    );
++    // The last call alone ran at 132 tok/s; all four together ran 1244 tokens in 12.412 s.
++    expect(stats.tokensPerSecond).toBeCloseTo(1244 / 12.412, 5);
++  });
++
++  it("forgets calls older than the last five", () => {
++    let stats = EMPTY_TOKEN_STATS;
++    for (let call = 0; call < 6; call += 1) {
++      const t0 = Date.parse("2026-12-10T12:00:00Z") + call * 10_000;
++      const sample = { inputTokens: 1000 + call, cachedInputTokens: 0 };
++      // The first call runs at 10 tok/s, the next five at 100 tok/s.
++      const tokens = call === 0 ? 10 : 100;
++      stats = nextTokenStats(stats, {
++        ...sample,
++        outputTokens: 0,
++        updatedAt: new Date(t0).toISOString(),
++      });
++      stats = nextTokenStats(stats, {
++        ...sample,
++        outputTokens: tokens,
++        updatedAt: new Date(t0 + 1000).toISOString(),
++      });
++    }
++    expect(stats.tokensPerSecond).toBe(100);
++  });
++});
++
++describe("OpenCode final step", () => {
++  const at = (time: string) => DateTime.makeUnsafe(`2026-12-10T${time}Z`);
++  // A real OpenCode turn: three tools, then a final reply. OpenCode timed that call at 4.94 s.
++  const turn = { id: "turn-10", status: "completed", startedAt: at("14:20:06.525") };
++  const entries = (
++    [
++      ["assistant_message", "14:20:12.336"],
++      ["reasoning", "14:20:12.335"],
++      ["dynamic_tool", "14:20:12.857"],
++      ["dynamic_tool", "14:20:48.088"],
++      ["dynamic_tool", "14:20:52.906"],
++      ["reasoning", "14:20:57.700"],
++      ["assistant_message", "14:20:57.823"],
++    ] as const
++  ).map(([type, time]) => ({
++    item: { type: type as string, providerTurnId: "turn-10", completedAt: at(time) },
++  }));
++  const finalUsage = {
++    inputTokens: 281_734,
++    cachedInputTokens: 279_412,
++    outputTokens: 293,
++    reasoningOutputTokens: 136,
++    updatedAt: "2026-12-10T14:20:57.968Z",
++  };
++
++  it("times the final call from the last tool to the final reply", () => {
++    // A checkpoint after the reply and another turn's items are ignored.
++    const others = [
++      { item: { type: "checkpoint", providerTurnId: null, completedAt: at("14:20:58.026") } },
++      { item: { type: "dynamic_tool", providerTurnId: "turn-9", completedAt: at("14:20:55.000") } },
++    ];
++    expect(finalStepSeconds(turn, [...entries, ...others])).toBeCloseTo(4.917, 3);
++    expect(finalStepSeconds({ ...turn, status: "running" }, entries)).toBeNull();
++  });
++
++  it("uses the turn start when the turn ran no tools", () => {
++    const replyOnly = entries.filter(({ item }) => item.type === "assistant_message").slice(1);
++    expect(finalStepSeconds(turn, replyOnly)).toBeCloseTo(51.298, 3);
++  });
++
++  it("counts output and reasoning once per sample", () => {
++    const step = finalStepFor("opencode", turn, entries);
++    const once = nextTokenStats(EMPTY_TOKEN_STATS, finalUsage, step);
++    expect(once.tokensPerSecond).toBeCloseTo(429 / 4.917, 3);
++    // Seeing the same sample again does not add a second call.
++    expect(nextTokenStats(once, finalUsage, step).recent).toHaveLength(1);
++  });
++
++  it("does not add Codex reasoning, which its output already includes", () => {
++    const step = finalStepFor("codex", turn, entries);
++    expect(nextTokenStats(EMPTY_TOKEN_STATS, finalUsage, step).tokensPerSecond).toBeCloseTo(
++      293 / 4.917,
++      3,
++    );
++  });
++
++  it("leaves Claude to its own start and end samples", () => {
++    expect(finalStepFor("claudeAgent", turn, entries)).toBeNull();
++  });
++});
++
++describe("cacheHitPercent", () => {
++  it("is cached input over total input", () => {
++    expect(cacheHitPercent(start)).toBe(90);
++    expect(cacheHitPercent({ ...start, inputTokens: 0 })).toBeNull();
++    expect(cacheHitPercent(null)).toBeNull();
++  });
++});
++
++describe("latestTurnTotals", () => {
++  const at = (time: string) => DateTime.makeUnsafe(`2026-12-11T${time}Z`);
++  // Real Antigravity turn totals: it reports usage per turn, not per model call.
++  const turns = [
++    {
++      providerThreadId: "ag",
++      completedAt: at("12:19:32"),
++      turnTokenUsage: {
++        usageStatus: "complete",
++        inputTokens: 2_538_242,
++        cachedInputTokens: 2_445_516,
++      },
++    },
++    {
++      providerThreadId: "ag",
++      completedAt: at("12:40:16"),
++      turnTokenUsage: {
++        usageStatus: "complete",
++        inputTokens: 1_664_015,
++        cachedInputTokens: 1_638_002,
++      },
++    },
++    {
++      providerThreadId: "ag",
++      completedAt: at("12:50:00"),
++      turnTokenUsage: { usageStatus: "unavailable" },
++    },
++    {
++      providerThreadId: "other",
++      completedAt: at("13:00:00"),
++      turnTokenUsage: { usageStatus: "complete", inputTokens: 10, cachedInputTokens: 0 },
++    },
++  ];
++
++  it("takes the provider thread's latest turn that has totals", () => {
++    expect(cacheHitPercent(latestTurnTotals(turns, "ag"))).toBeCloseTo(98.437, 2);
++    expect(latestTurnTotals(turns, "missing")).toBeNull();
++  });
++});
+diff --git a/apps/web/src/components/chat/tokenStats.ts b/apps/web/src/components/chat/tokenStats.ts
+new file mode 100644
+index 00000000..0eef8318
+--- /dev/null
++++ b/apps/web/src/components/chat/tokenStats.ts
+@@ -0,0 +1,193 @@
++import type { OrchestrationV2ProviderTurnTokenUsage } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { useState } from "react";
++
++type Usage = Pick<
++  OrchestrationV2ProviderTurnTokenUsage,
++  "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningOutputTokens" | "updatedAt"
++>;
++
++export interface TokenStats {
++  readonly sample: Usage | null;
++  /** `updatedAt` of the last sample timed by its final step, so it is timed once. */
++  readonly stepTimedAt: string | null;
++  /** The last few measured calls, newest last. */
++  readonly recent: ReadonlyArray<{ readonly tokens: number; readonly seconds: number }>;
++  readonly tokensPerSecond: number | null;
++}
++
++const SPEED_WINDOW = 5;
++export const EMPTY_TOKEN_STATS: TokenStats = {
++  sample: null,
++  stepTimedAt: null,
++  recent: [],
++  tokensPerSecond: null,
++};
++
++/** What the thread details card shows for the latest model call. */
++export interface TokenStatsView {
++  readonly tokensPerSecond: number | null;
++  readonly cacheHitPercent: number | null;
++}
++
++function withCall(previous: TokenStats, call: { tokens: number; seconds: number }) {
++  const recent = [...previous.recent, call].slice(-SPEED_WINDOW);
++  const total = recent.reduce(
++    (sum, entry) => ({ tokens: sum.tokens + entry.tokens, seconds: sum.seconds + entry.seconds }),
++    { tokens: 0, seconds: 0 },
++  );
++  return { recent, tokensPerSecond: total.tokens / total.seconds };
++}
++
++/** A completed turn's final model call, for providers that report usage once per finished call. */
++export interface FinalStep {
++  readonly seconds: number;
++  /** OpenCode counts reasoning apart from output; Claude's and Codex's output include it. */
++  readonly addsReasoning: boolean;
++}
++
++/**
++ * Claude reports a call at stream start and end with equal input counts; output growth over that
++ * gap is its speed. OpenCode and Codex report once per finished call, so `finalStep` times their
++ * final call. Speed is total tokens over total time for the last few calls.
++ */
++export function nextTokenStats(
++  previous: TokenStats,
++  usage: Usage | null,
++  finalStep: FinalStep | null = null,
++): TokenStats {
++  const prior = previous.sample;
++  if (usage && finalStep !== null) {
++    if (usage.updatedAt === previous.stepTimedAt) return { ...previous, sample: usage };
++    const tokens =
++      (usage.outputTokens ?? 0) +
++      (finalStep.addsReasoning ? (usage.reasoningOutputTokens ?? 0) : 0);
++    if (tokens <= 0 || finalStep.seconds <= 0) {
++      return { ...previous, sample: usage, stepTimedAt: usage.updatedAt };
++    }
++    return {
++      ...withCall(previous, { tokens, seconds: finalStep.seconds }),
++      sample: usage,
++      stepTimedAt: usage.updatedAt,
++    };
++  }
++  if (!usage || !prior || usage.inputTokens === undefined) {
++    return { ...previous, sample: usage };
++  }
++  const sameCall =
++    usage.inputTokens === prior.inputTokens && usage.cachedInputTokens === prior.cachedInputTokens;
++  const tokens = (usage.outputTokens ?? 0) - (prior.outputTokens ?? 0);
++  const seconds = (Date.parse(usage.updatedAt) - Date.parse(prior.updatedAt)) / 1000;
++  if (!sameCall || tokens <= 0 || seconds <= 0) return { ...previous, sample: usage };
++  return { ...previous, ...withCall(previous, { tokens, seconds }), sample: usage };
++}
++
++/**
++ * Seconds of a completed turn's final model call: from the last other item's end (or the turn's
++ * start) to the final reply's end. On real OpenCode turns this matched OpenCode's own per-call
++ * timing within 2%, including the wait for the first token.
++ */
++export function finalStepSeconds(
++  turn:
++    | {
++        readonly id: string;
++        readonly status: string;
++        readonly startedAt: DateTime.Utc | null;
++      }
++    | undefined,
++  entries: ReadonlyArray<{
++    readonly item: {
++      readonly type: string;
++      readonly providerTurnId?: string | null | undefined;
++      readonly completedAt?: DateTime.Utc | null | undefined;
++    };
++  }>,
++): number | null {
++  if (turn?.status !== "completed" || !turn.startedAt) return null;
++  const ended = entries.flatMap(({ item }) =>
++    item.providerTurnId === turn.id && item.completedAt
++      ? [{ type: item.type, at: DateTime.toEpochMillis(item.completedAt) }]
++      : [],
++  );
++  const end = Math.max(...ended.filter((e) => e.type === "assistant_message").map((e) => e.at));
++  const start = Math.max(
++    DateTime.toEpochMillis(turn.startedAt),
++    ...ended
++      .filter((e) => e.type !== "assistant_message" && e.type !== "reasoning" && e.at < end)
++      .map((e) => e.at),
++  );
++  return Number.isFinite(end) && end > start ? (end - start) / 1000 : null;
++}
++
++/** The final step to time for providers that report usage once per finished call, else null. */
++export function finalStepFor(
++  driver: string | undefined,
++  ...args: Parameters<typeof finalStepSeconds>
++): FinalStep | null {
++  if (driver !== "opencode" && driver !== "codex") return null;
++  const seconds = finalStepSeconds(...args);
++  return seconds === null ? null : { seconds, addsReasoning: driver === "opencode" };
++}
++
++type TurnTotals = {
++  readonly usageStatus?: string | undefined;
++  readonly inputTokens?: number | undefined;
++  readonly cachedInputTokens?: number | undefined;
++};
++
++/** The latest completed turn's totals on a provider thread, such as Antigravity's per-turn usage. */
++export function latestTurnTotals(
++  turns: ReadonlyArray<{
++    readonly providerThreadId: string | null;
++    readonly completedAt: DateTime.Utc | null;
++    readonly turnTokenUsage?: TurnTotals | undefined;
++  }>,
++  providerThreadId: string | undefined,
++): TurnTotals | null {
++  let latest: (typeof turns)[number] | undefined;
++  for (const turn of turns) {
++    if (turn.providerThreadId !== providerThreadId || !turn.completedAt) continue;
++    if (turn.turnTokenUsage?.inputTokens === undefined) continue;
++    if (!latest?.completedAt || DateTime.isGreaterThan(turn.completedAt, latest.completedAt)) {
++      latest = turn;
++    }
++  }
++  return latest?.turnTokenUsage ?? null;
++}
++
++export function cacheHitPercent(
++  usage: Pick<Usage, "inputTokens" | "cachedInputTokens"> | null | undefined,
++): number | null {
++  if (!usage?.inputTokens || usage.cachedInputTokens === undefined) return null;
++  return (usage.cachedInputTokens / usage.inputTokens) * 100;
++}
++
++/**
++ * Watches the thread's usage samples so the speed is ready whenever the details card opens.
++ * Without live usage, as with Antigravity, the cache rate comes from the latest turn's totals.
++ */
++export function useTokenStats(
++  usage: Usage | null,
++  threadKey: string | null,
++  finalStep: FinalStep | null = null,
++  turnTotals: TurnTotals | null = null,
++): TokenStatsView {
++  const [state, setState] = useState<{ threadKey: string | null; stats: TokenStats }>(() => ({
++    threadKey,
++    stats: nextTokenStats(EMPTY_TOKEN_STATS, usage, finalStep),
++  }));
++  // Each sample is folded in once, during render, as React advises for derived state. A final
++  // step can finish timing after its sample arrives, so an untimed sample is retried.
++  if (state.threadKey !== threadKey) {
++    setState({ threadKey, stats: nextTokenStats(EMPTY_TOKEN_STATS, usage, finalStep) });
++  } else if (
++    usage?.updatedAt !== state.stats.sample?.updatedAt ||
++    (finalStep !== null && usage !== null && usage.updatedAt !== state.stats.stepTimedAt)
++  ) {
++    setState({ threadKey, stats: nextTokenStats(state.stats, usage, finalStep) });
++  }
++  return {
++    tokensPerSecond: state.threadKey === threadKey ? state.stats.tokensPerSecond : null,
++    cacheHitPercent: cacheHitPercent(usage) ?? cacheHitPercent(turnTotals),
++  };
++}
+diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
+index 41d7914b..76c2d52b 100644
+--- a/apps/web/src/components/sidebar/SidebarChrome.tsx
++++ b/apps/web/src/components/sidebar/SidebarChrome.tsx
+@@ -38,6 +38,7 @@ import { readIssueListPreferences } from "../issue/issueListPreferences";
+ import { IssueGlyph } from "../issue/issuePresentation";
+ import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
++import { SidebarUsageRings, useSidebarUsage } from "./SidebarUsageRings";
+ import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
+ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
+ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
+@@ -237,6 +238,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+   const pullRequestsSupported = usePullRequestsSupported();
+   const issuesSupported = useIssuesSupported();
+   const [hiddenEntries] = useHiddenNavigationEntries();
++  const usage = useSidebarUsage();
+   const closeMobileSidebar = () => {
+     if (isMobile) {
+       setOpenMobile(false);
+@@ -302,13 +304,14 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+               onClick={handleIssuesClick}
+             />
+           ) : null}
+-          {!hiddenEntries.includes("usage") ? (
++          {usage.summaries.length === 0 && !hiddenEntries.includes("usage") ? (
+             <SidebarUtilityItem
+               icon={<ChartNoAxesColumnIcon />}
+               label={gt`Usage`}
+               onClick={handleUsageClick}
+             />
+           ) : null}
++          <SidebarUsageRings summaries={usage.summaries} now={usage.now} />
+         </>
+       )}
+       <SidebarThreadUndoNotice />
+diff --git a/apps/web/src/components/sidebar/SidebarUsageRings.tsx b/apps/web/src/components/sidebar/SidebarUsageRings.tsx
+new file mode 100644
+index 00000000..a8493642
+--- /dev/null
++++ b/apps/web/src/components/sidebar/SidebarUsageRings.tsx
+@@ -0,0 +1,242 @@
++import { useAtomValue } from "@effect/atom-react";
++import {
++  collectLimitAccounts,
++  collectLimitPools,
++  displayLimitWindows,
++  type LimitPool,
++  type LimitPoolWindow,
++} from "@t3tools/shared/usageLimits";
++import { formatResetsIn } from "@t3tools/shared/usageLimitsCopy";
++import { useNavigate } from "@tanstack/react-router";
++import { useGT, useMessages } from "gt-react";
++import { memo, useEffect, useState } from "react";
++
++import { environmentPresentations } from "../../state/presentation";
++import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
++import { ClaudeAI, OpenAI } from "../Icons";
++import { providerClients } from "../settings/providerDriverMeta";
++import { SharedTooltipTrigger } from "../ui/shared-tooltip";
++import { SidebarMenuButton, SidebarMenuItem, useSidebarMobile } from "../ui/sidebar";
++
++// Lucide's own grid and circle (24 units, r=10, stroke 2), drawn at the footer's icon size, so
++// the ring matches the circle icon beside it exactly.
++const SIZE = 24;
++const STROKE = 2;
++const LOGO = 12;
++const RADIUS = 10;
++const CENTER = SIZE / 2;
++/** Degrees left empty at 3 and 9 o'clock so the two halves read as separate meters. */
++const GAP_DEG = 14;
++const HALF = Math.PI * RADIUS * ((180 - GAP_DEG) / 180);
++
++interface UsageSummary {
++  readonly driver: LimitPool["driver"];
++  readonly label: string;
++  readonly displayName: string;
++  readonly accentColor: string | undefined;
++  readonly session: LimitPoolWindow | undefined;
++  readonly weekly: LimitPoolWindow | undefined;
++}
++
++/** Antigravity reports Gemini and third-party pools side by side; only Gemini's is its own. */
++function relevantWindows(pool: LimitPool): readonly LimitPoolWindow[] {
++  const windows = displayLimitWindows(pool);
++  if (pool.driver !== "antigravity") return windows;
++  const gemini = windows.filter(
++    (window) =>
++      window.id.toLowerCase().startsWith("gemini") ||
++      window.label.toLowerCase().startsWith("gemini"),
++  );
++  return gemini.length > 0 ? gemini : windows;
++}
++
++function summarize(pool: LimitPool): UsageSummary | null {
++  const windows = relevantWindows(pool);
++  const session = windows.find((window) => window.kind === "session");
++  const weekly = windows.find((window) => window.kind === "weekly");
++  if (!session && !weekly) return null;
++  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
++  const account = pool.accounts[0];
++  return {
++    driver: pool.driver,
++    label,
++    displayName: account?.displayName ?? label,
++    accentColor: account?.accentColor,
++    session,
++    weekly,
++  };
++}
++
++/** Providers with a session or weekly limit, recomputed live; `now` ticks once a minute. */
++export function useSidebarUsage(): {
++  readonly summaries: readonly UsageSummary[];
++  readonly now: number;
++} {
++  const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
++  const [now, setNow] = useState(() => Date.now());
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a minute timer keeps reset countdowns current while mounted
++  useEffect(() => {
++    const id = window.setInterval(() => setNow(Date.now()), 60_000);
++    return () => window.clearInterval(id);
++  }, []);
++  const summaries = collectLimitPools(collectLimitAccounts(presentations), now).flatMap((pool) => {
++    const summary = summarize(pool);
++    return summary ? [summary] : [];
++  });
++  return { summaries, now };
++}
++
++/** Half-circle arc starting at 9 o'clock, going over the top (`top`) or under the bottom. */
++function halfPath(top: boolean): string {
++  const offset = (GAP_DEG / 2) * (Math.PI / 180);
++  const startAngle = Math.PI - offset;
++  const endAngle = offset;
++  const y = (angle: number) => CENTER + (top ? -1 : 1) * RADIUS * Math.sin(angle);
++  const x = (angle: number) => CENTER + RADIUS * Math.cos(angle);
++  return `M ${x(startAngle)} ${y(startAngle)} A ${RADIUS} ${RADIUS} 0 0 ${top ? 1 : 0} ${x(endAngle)} ${y(endAngle)}`;
++}
++
++const TOP = halfPath(true);
++const BOTTOM = halfPath(false);
++
++function Half({ d, remaining }: { readonly d: string; readonly remaining: number | null }) {
++  const filled = remaining === null ? 0 : (Math.max(0, Math.min(100, remaining)) / 100) * HALF;
++  return (
++    <>
++      <path d={d} fill="none" stroke="currentColor" strokeOpacity={0.25} strokeWidth={STROKE} />
++      {filled > 0 ? (
++        <path
++          d={d}
++          fill="none"
++          stroke="currentColor"
++          strokeWidth={STROKE}
++          strokeDasharray={`${filled} ${HALF}`}
++        />
++      ) : null}
++    </>
++  );
++}
++
++function Row({
++  name,
++  window,
++  now,
++}: {
++  readonly name: string;
++  readonly window: LimitPoolWindow | undefined;
++  readonly now: number;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  if (!window) return null;
++  const reset = window.members
++    .map((member) => member.window)
++    .filter((candidate) => candidate.resetsAt !== undefined)
++    .sort((a, b) => Date.parse(a.resetsAt ?? "") - Date.parse(b.resetsAt ?? ""))[0];
++  const resetText = reset ? formatResetsIn(reset, now, m, "in") : null;
++  return (
++    <div className="tabular-nums">
++      {name} · {gt`${{ remaining: Math.round(window.remainingPercent) }}% left`}
++      {resetText ? <span className="text-muted-foreground"> · {resetText}</span> : null}
++    </div>
++  );
++}
++
++const LOGO_AT = (SIZE - LOGO) / 2;
++
++/**
++ * Single-colour marks nested in the ring's own svg, so they take the footer's icon colour and
++ * hover like the lucide icons beside them. Antigravity's bundled mark is a downscaled PNG, so it
++ * gets Gemini's spark as a vector instead (the ring shows Gemini's limits).
++ */
++function ProviderMark({ summary }: { readonly summary: UsageSummary }) {
++  const box = { x: LOGO_AT, y: LOGO_AT, width: LOGO, height: LOGO };
++  switch (summary.driver) {
++    case "claudeAgent":
++      return <ClaudeAI {...box} className="fill-current" />;
++    case "codex":
++      return <OpenAI {...box} className="fill-current" />;
++    case "antigravity":
++      return (
++        <svg {...box} viewBox="0 0 24 24" fill="currentColor">
++          <path d="M12 0C12 6.627 17.373 12 24 12C17.373 12 12 17.373 12 24C12 17.373 6.627 12 0 12C6.627 12 12 6.627 12 0Z" />
++        </svg>
++      );
++    default:
++      return (
++        <foreignObject {...box}>
++          <ProviderInstanceIcon
++            driverKind={summary.driver}
++            displayName={summary.displayName}
++            showBadge={false}
++            className="size-3 grayscale"
++            iconClassName="size-3"
++          />
++        </foreignObject>
++      );
++  }
++}
++
++const UsageRing = memo(function UsageRing({
++  summary,
++  now,
++  onOpen,
++}: {
++  readonly summary: UsageSummary;
++  readonly now: number;
++  readonly onOpen: () => void;
++}) {
++  const gt = useGT();
++  const { session, weekly } = summary;
++  return (
++    <SharedTooltipTrigger
++      side="top"
++      label={
++        <div className="flex flex-col gap-0.5 text-left">
++          <div className="font-medium">{summary.label}</div>
++          <Row name={gt`Session`} window={session} now={now} />
++          <Row name={gt`Weekly`} window={weekly} now={now} />
++        </div>
++      }
++      render={
++        <SidebarMenuButton
++          aria-label={gt`${{ provider: summary.label }} usage`}
++          onClick={onOpen}
++          size="icon"
++        />
++      }
++    >
++      <svg aria-hidden viewBox={`0 0 ${SIZE} ${SIZE}`} className="size-4">
++        <Half d={TOP} remaining={session ? session.remainingPercent : null} />
++        <Half d={BOTTOM} remaining={weekly ? weekly.remainingPercent : null} />
++        <ProviderMark summary={summary} />
++      </svg>
++    </SharedTooltipTrigger>
++  );
++});
++
++/** ChatGPT-style meters: the top half is the session window, the bottom half the weekly one. */
++export const SidebarUsageRings = memo(function SidebarUsageRings({
++  summaries,
++  now,
++}: {
++  readonly summaries: readonly UsageSummary[];
++  readonly now: number;
++}) {
++  const navigate = useNavigate();
++  const { isMobile, setOpenMobile } = useSidebarMobile();
++  if (summaries.length === 0) return null;
++  const openUsage = () => {
++    if (isMobile) setOpenMobile(false);
++    void navigate({ to: "/usage" });
++  };
++  return (
++    <>
++      {summaries.map((summary) => (
++        <SidebarMenuItem key={summary.driver} className="shrink-0">
++          <UsageRing summary={summary} now={now} onOpen={openUsage} />
++        </SidebarMenuItem>
++      ))}
++    </>
++  );
++});
+diff --git a/apps/web/src/modelOrdering.test.ts b/apps/web/src/modelOrdering.test.ts
+new file mode 100644
+index 00000000..dc2fee24
+--- /dev/null
++++ b/apps/web/src/modelOrdering.test.ts
+@@ -0,0 +1,40 @@
++import type { ProviderInstanceId } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++
++import { recentModelRanks, sortProviderModelItems } from "./modelOrdering";
++
++const codex = "codex" as ProviderInstanceId;
++const claude = "claude" as ProviderInstanceId;
++const now = Date.parse("2026-12-10T12:00:00Z");
++const thread = (instanceId: ProviderInstanceId, model: string, daysAgo: number | null) => ({
++  modelSelection: { instanceId, model },
++  latestUserMessageAt: daysAgo === null ? null : new Date(now - daysAgo * 86_400_000).toISOString(),
++});
++
++describe("recentModelRanks", () => {
++  it("ranks by thread count, then recency, and skips old or empty threads", () => {
++    const ranks = recentModelRanks(
++      [
++        thread(claude, "opus", 1),
++        thread(codex, "gpt", 5),
++        thread(codex, "gpt", 6),
++        thread(claude, "sonnet", 0),
++        thread(claude, "haiku", 30),
++        thread(claude, "fable", null),
++      ],
++      now,
++    );
++    expect([...ranks.keys()]).toEqual(["codex:gpt", "claude:sonnet", "claude:opus"]);
++  });
++
++  it("puts ranked models first when sorting", () => {
++    const items = [
++      { instanceId: claude, slug: "opus" },
++      { instanceId: codex, slug: "gpt" },
++    ];
++    const sorted = sortProviderModelItems(items, {
++      recentRanks: new Map([["codex:gpt", 0]]),
++    });
++    expect(sorted.map((item) => item.slug)).toEqual(["gpt", "opus"]);
++  });
++});
+diff --git a/apps/web/src/modelOrdering.ts b/apps/web/src/modelOrdering.ts
+index c8b5d9ce..0b6c1c16 100644
+--- a/apps/web/src/modelOrdering.ts
++++ b/apps/web/src/modelOrdering.ts
+@@ -61,9 +61,12 @@ export function sortProviderModelItems<T extends ProviderModelItem>(
+     readonly favoriteModelKeys?: ReadonlySet<string> | ReadonlyArray<string>;
+     readonly groupFavorites?: boolean;
+     readonly instanceOrder?: ReadonlyArray<ProviderInstanceId>;
++    /** Model keys to show first, by rank, as `recentModelRanks` returns. */
++    readonly recentRanks?: ReadonlyMap<string, number>;
+   },
+ ): T[] {
+   const favoriteModelKeys = toSet(options?.favoriteModelKeys);
++  const recentRanks = options?.recentRanks;
+   const instanceOrder = new Map(
+     Arr.map(options?.instanceOrder ?? [], (instanceId, index) => [instanceId, index] as const),
+   );
+@@ -71,6 +74,9 @@ export function sortProviderModelItems<T extends ProviderModelItem>(
+     Arr.map(items, (item) => providerModelKey(item.instanceId, item.slug)),
+   );
+   const orders: Array<Order.Order<T>> = [
++    ...(recentRanks
++      ? [byOptionalRank<T>((item) => recentRanks.get(providerModelKey(item.instanceId, item.slug)))]
++      : []),
+     ...(options?.groupFavorites === true
+       ? [
+           byTrueFirst<T>((item) =>
+@@ -84,3 +90,32 @@ export function sortProviderModelItems<T extends ProviderModelItem>(
+ 
+   return Arr.sort(items, Order.combineAll(orders));
+ }
++
++/**
++ * Ranks the models of threads with a message in the last `days` days, most threads first, then
++ * the most recent message. Keeps the top `limit`.
++ * ponytail: counts each thread once for its current model, so a thread that switched models
++ * credits only the last one; record each pick if that ever skews the ranking.
++ */
++export function recentModelRanks(
++  threads: ReadonlyArray<{
++    readonly modelSelection: { readonly instanceId: ProviderInstanceId; readonly model: string };
++    readonly latestUserMessageAt: string | null;
++  }>,
++  now: number,
++  options?: { readonly days?: number; readonly limit?: number },
++): ReadonlyMap<string, number> {
++  const since = now - (options?.days ?? 14) * 86_400_000;
++  const usage = new Map<string, { count: number; last: number }>();
++  for (const thread of threads) {
++    const at = thread.latestUserMessageAt ? Date.parse(thread.latestUserMessageAt) : Number.NaN;
++    if (!(at >= since)) continue;
++    const key = providerModelKey(thread.modelSelection.instanceId, thread.modelSelection.model);
++    const seen = usage.get(key);
++    usage.set(key, { count: (seen?.count ?? 0) + 1, last: Math.max(seen?.last ?? 0, at) });
++  }
++  const ranked = [...usage]
++    .sort(([, a], [, b]) => b.count - a.count || b.last - a.last)
++    .slice(0, options?.limit ?? 5);
++  return new Map(ranked.map(([key], index) => [key, index] as const));
++}
+diff --git a/packages/shared/src/usageLimits.test.ts b/packages/shared/src/usageLimits.test.ts
+index 70af9257..79d3a5f2 100644
+--- a/packages/shared/src/usageLimits.test.ts
++++ b/packages/shared/src/usageLimits.test.ts
+@@ -339,6 +339,80 @@ describe("pools", () => {
+     expect(collectLimitAccounts(input)).toHaveLength(1);
+   });
+ 
++  it("merges keyless Antigravity instances across environments when reset timestamps match and keeps the freshest read", () => {
++    const agyDriver = ProviderDriverKind.make("antigravity");
++    const agyId = ProviderInstanceId.make("antigravity");
++    const olderAgy = provider({
++      driver: agyDriver,
++      instanceId: agyId,
++      auth: { status: "authenticated", label: "Google account" },
++      usageLimits: {
++        checkedAt: "2026-09-03T11:00:00.000Z",
++        windows: [
++          {
++            id: "gemini-5h",
++            kind: "session",
++            label: "Gemini Models · 5-hour",
++            usedPercent: 69,
++            resetsAt: "2026-09-03T13:45:00.000Z",
++          },
++        ],
++      },
++    });
++    const fresherAgy = provider({
++      driver: agyDriver,
++      instanceId: agyId,
++      auth: { status: "authenticated", label: "Google account" },
++      usageLimits: {
++        checkedAt: "2026-09-03T11:03:00.000Z",
++        windows: [
++          {
++            id: "gemini-5h",
++            kind: "session",
++            label: "Gemini Models · 5-hour",
++            usedPercent: 73,
++            resetsAt: "2026-09-03T13:45:12.000Z",
++          },
++        ],
++      },
++    });
++    const sameAccountInput = new Map([
++      [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [olderAgy] } }],
++      [
++        EnvironmentId.make("env-b"),
++        { entry: { target: { label: "VPS" } }, serverConfig: { providers: [fresherAgy] } },
++      ],
++    ]);
++    const merged = collectLimitAccounts(sameAccountInput);
++    expect(merged).toHaveLength(1);
++    expect(merged[0]?.limits.windows[0]?.usedPercent).toBe(73);
++    expect(merged[0]?.environments).toEqual([
++      { environmentId: "env-a", label: "Laptop" },
++      { environmentId: "env-b", label: "VPS" },
++    ]);
++
++    const otherAccountAgy = {
++      ...fresherAgy,
++      usageLimits: {
++        ...fresherAgy.usageLimits!,
++        windows: [
++          {
++            ...fresherAgy.usageLimits!.windows[0]!,
++            resetsAt: "2026-09-03T15:30:00.000Z",
++          },
++        ],
++      },
++    };
++    const distinctInput = new Map([
++      [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [olderAgy] } }],
++      [
++        EnvironmentId.make("env-b"),
++        { entry: { target: { label: "VPS" } }, serverConfig: { providers: [otherAccountAgy] } },
++      ],
++    ]);
++    expect(collectLimitAccounts(distinctInput)).toHaveLength(2);
++  });
++
+   it("takes windows from a fresher hub read but credits and redeem from the native instance", () => {
+     const native = provider({
+       driver: claude,
+diff --git a/packages/shared/src/usageLimits.ts b/packages/shared/src/usageLimits.ts
+index 841f9e00..ac5cc13d 100644
+--- a/packages/shared/src/usageLimits.ts
++++ b/packages/shared/src/usageLimits.ts
+@@ -278,11 +278,43 @@ function limitAccountKeyResolver(presentations: LimitPresentations) {
+   );
+ }
+ 
++function keylessResetSignature(
++  instanceId: ProviderInstanceId,
++  limits: ServerProviderUsageLimits | undefined,
++): string | null {
++  const windows = limits?.windows ?? [];
++  if (windows.length === 0) return null;
++  const timed = windows
++    .filter((win) => win.resetsAt !== undefined && Number.isFinite(Date.parse(win.resetsAt)))
++    .map((win) => `${win.id}@${Math.round(Date.parse(win.resetsAt!) / 300_000)}`)
++    .sort();
++  if (timed.length > 0) return timed.join("|");
++  if (windows.every((win) => win.usedPercent === 0)) {
++    return `idle:${instanceId}:${windows
++      .map((win) => win.id)
++      .sort()
++      .join(",")}`;
++  }
++  return null;
++}
++
+ const nativeRowKey = (
+   resolveKey: ReturnType<typeof accountKeyResolver>,
+   environmentId: EnvironmentId,
+   provider: ServerProvider,
+-) => resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`;
++) => {
++  const resolved = resolveKey(nativeReport(provider));
++  if (resolved) return resolved;
++  if (
++    !provider.auth.email &&
++    !provider.auth.workspaceId &&
++    !provider.usageLimits?.credentialFingerprint
++  ) {
++    const resetSig = keylessResetSignature(provider.instanceId, provider.usageLimits);
++    if (resetSig) return `${provider.driver}:reset-sig:${resetSig}`;
++  }
++  return `${environmentId}:${provider.instanceId}`;
++};
+ 
+ const hubRowKey = (
+   resolveKey: ReturnType<typeof accountKeyResolver>,

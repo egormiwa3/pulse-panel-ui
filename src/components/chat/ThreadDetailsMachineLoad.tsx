@@ -37,6 +37,8 @@ function readDocumentVisible(): boolean {
 
 const readServerDocumentVisible = () => true;
 
+const GIB = 1024 ** 3;
+
 const toneOf = (level: HostPressureLevel | undefined): UsageTone =>
   level === "severe" ? "error" : level === "elevated" ? "warning" : null;
 
@@ -47,18 +49,22 @@ function CpuSparkline({
   readonly points: ReadonlyArray<number>;
   readonly tone: UsageTone;
 }) {
-  if (points.length < 2) return null;
-  const width = 68;
-  const height = 14;
-  const step = width / Math.max(1, points.length - 1);
-  const coords = points.map((pct, idx) => {
-    const x = Number((idx * step).toFixed(1));
+  if (points.length === 0) return null;
+  const samples = points.length === 1 ? [points[0]!, points[0]!] : points;
+  const width = 64;
+  const height = 16;
+  const padX = 2;
+  const innerW = width - padX * 2;
+  const step = innerW / Math.max(1, samples.length - 1);
+  const coords = samples.map((pct, idx) => {
+    const x = Number((padX + idx * step).toFixed(1));
     const clamped = Math.max(0, Math.min(100, pct));
-    const y = Number((height - 1.5 - (clamped / 100) * (height - 3)).toFixed(1));
-    return `${x},${y}`;
+    const y = Number((height - 2.5 - (clamped / 100) * (height - 5)).toFixed(1));
+    return { x, y };
   });
-  const linePath = `M ${coords.join(" L ")}`;
-  const areaPath = `${linePath} L ${width},${height} L 0,${height} Z`;
+  const last = coords.at(-1)!;
+  const linePath = `M ${coords.map((c) => `${c.x},${c.y}`).join(" L ")}`;
+  const areaPath = `${linePath} L ${last.x},${height} L ${coords[0]!.x},${height} Z`;
   const strokeClass =
     tone === "error" ? "text-error" : tone === "warning" ? "text-warning" : "text-success";
 
@@ -75,10 +81,11 @@ function CpuSparkline({
         d={linePath}
         fill="none"
         stroke="currentColor"
-        strokeWidth={1.35}
+        strokeWidth={1.5}
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+      <circle cx={last.x} cy={last.y} r={2} fill="currentColor" />
     </svg>
   );
 }
@@ -250,30 +257,30 @@ export function ThreadDetailsMachineLoad({
       : toneOf(worstHostPressureLevel({ ...pressure, memory: "none", disk: "none" }));
   const cpuTone: UsageTone =
     rawCpuTone ??
-    (cpuPct !== null && cpuPct >= 90
+    (cpuPct !== null && cpuPct >= 92
       ? "error"
-      : cpuPct !== null && cpuPct >= 75
+      : cpuPct !== null && cpuPct >= 80
         ? "warning"
         : null);
   const memTone: UsageTone =
     toneOf(pressure?.memory) ??
-    (memPct !== null && memPct >= 92
+    (memPct !== null && memPct >= 93
       ? "error"
-      : memPct !== null && memPct >= 82
+      : memPct !== null && memPct >= 84
         ? "warning"
         : null);
-  const diskPct = storage?.primary.usedPercent ?? null;
+  const freeDiskBytes = storage?.primary.freeBytes ?? null;
   const diskTone: UsageTone =
     toneOf(pressure?.disk) ??
-    (diskPct !== null && diskPct >= 92
+    (freeDiskBytes !== null && freeDiskBytes < 8 * GIB
       ? "error"
-      : diskPct !== null && diskPct >= 85
+      : freeDiskBytes !== null && freeDiskBytes < 18 * GIB
         ? "warning"
         : null);
-  const worstTone: UsageTone =
-    cpuTone === "error" || memTone === "error" || diskTone === "error"
+  const computeTone: UsageTone =
+    cpuTone === "error" || memTone === "error"
       ? "error"
-      : cpuTone === "warning" || memTone === "warning" || diskTone === "warning"
+      : cpuTone === "warning" || memTone === "warning"
         ? "warning"
         : null;
   const sparkPoints = cpuHistory.envId === environmentId ? cpuHistory.points : [];
@@ -288,18 +295,18 @@ export function ThreadDetailsMachineLoad({
     >
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
-          <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
             <span
               aria-hidden
               className={
-                worstTone === "error"
-                  ? "size-1.5 rounded-full bg-error"
-                  : worstTone === "warning"
-                    ? "size-1.5 rounded-full bg-warning"
-                    : "size-1.5 rounded-full bg-success"
+                computeTone === "error"
+                  ? "size-2 shrink-0 rounded-full bg-error"
+                  : computeTone === "warning"
+                    ? "size-2 shrink-0 rounded-full bg-warning"
+                    : "size-2 shrink-0 rounded-full bg-success"
               }
             />
-            <span className="font-medium tabular-nums">
+            <span className="shrink-0 font-semibold whitespace-nowrap text-foreground/90 tabular-nums">
               {gt`${plural(
                 { count: snapshot.cpuCount },
                 {
@@ -309,12 +316,14 @@ export function ThreadDetailsMachineLoad({
               )}`}
             </span>
             {memPct !== null ? (
-              <span className="text-muted-foreground/75 tabular-nums">
+              <span className="truncate text-muted-foreground tabular-nums">
                 {`· ${gt({ context: "machine load row label" })`Memory`} ${memPct}%`}
               </span>
             ) : null}
           </div>
-          <CpuSparkline points={sparkPoints} tone={cpuTone} />
+          <div className="shrink-0">
+            <CpuSparkline points={sparkPoints} tone={cpuTone} />
+          </div>
         </div>
 
         <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
@@ -371,21 +380,12 @@ export function ThreadDetailsMachineLoad({
           ) : null}
         </div>
 
-        {(storage !== null && storage.primary.usedPercent >= 85) || topAgents.length > 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pt-0.5 text-3xs tabular-nums">
-            {storage !== null && storage.primary.usedPercent >= 85 ? (
-              <span
-                className={
-                  diskTone === "error" ? "text-error-foreground" : "text-warning-foreground"
-                }
-              >
-                {`${gt`${{ free: formatBytes(storage.primary.freeBytes) }} free of ${{ total: formatBytes(storage.primary.totalBytes) }}`} (${storage.primary.usedPercent}%)`}
-              </span>
-            ) : null}
+        {topAgents.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-0.5 text-xs tabular-nums">
             {topAgents.map((agent, idx) => (
               <span
                 key={agent.threadId ?? `${agent.agent}:${idx}`}
-                className="rounded bg-secondary/70 px-1.5 py-0.5 text-muted-foreground"
+                className="rounded-md bg-secondary/75 px-2 py-0.5 text-muted-foreground"
               >
                 {`${agent.agent} · ${formatBytes(agent.memoryBytes)}${agent.cpuCores !== null ? ` · ${agent.cpuCores.toFixed(1)}c` : ""}`}
               </span>

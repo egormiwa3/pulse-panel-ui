@@ -4,12 +4,22 @@
 
 ![Pulse Panel UI Preview](./docs/preview.png)
 
-A zero-chip, high-density telemetry HUD pinned directly beneath the machine header in the right-hand thread details card:
+A clean, readable, zero-chip telemetry and quota HUD pinned right beneath the machine header in the right-hand thread details card—paired with sidebar usage rings and smart recent-model ranking.
 
-- **All-Providers Quota Matrix (No Chips):** Every active signed-in and `CLIProxyAPI` hub account is deduplicated, grouped by provider family (`Antigravity`, `Claude`, `Codex`, etc.), and displayed simultaneously with paired **`5h` / `7d`** micro-gauges, elapsed-window pacing ticks (`|`), multi-account fleet summary (`×2 · 43%`), and live reset countdowns (`↻ 3h 23m`).
-- **Smart Bucket Splitting:** Multi-bucket quotas such as `Antigravity` (`Gemini` vs `Claude / GPT`) split into clean sub-rows without label truncation.
-- **Session & Context Telemetry:** Displays context `%` + token budget (`22% · 216k / 1m`), auto-compaction tick, prompt **Cache Hit `%`**, throughput (**`tok/s`**), output/reasoning token counts, tool calls, and turn cost when reported.
-- **Live System HUD & CPU Sparkline:** Streams real-time **CPU** (with a rolling 24-sample inline SVG sparkline & core count), **Memory**, and **Disk** gauges with smart warning/critical thresholds, remaining free disk space alerts, and heaviest active agent processes—using the stock server's built-in `HostResourcesSnapshot` RPC (zero external daemons).
+## What Changes
+
+- **All-Providers Pooled Quota Matrix (1:1 Parity with `/usage`):**
+  - Displays every active provider family (`Antigravity`, `Codex`, `Claude`, etc.) simultaneously with full-size readable rows, elapsed-window pacing ticks (`|`), clean tier badges (`Pro`, `Max`, `Plus`), and compact reset timers (`↻ 2h 42m`, `↻ 5d 10h`).
+  - Uses `@t3tools/shared/usageLimits` (`displayLimitWindows` + `usageLimitsShowUsed`) so `% left` / `% used` numbers match the `/usage` page to the exact percentage point.
+  - Collapses untouched `100% left` (`0% used`) secondary sub-buckets (such as `Claude / GPT` under `Antigravity`) into a single expandable summary row.
+- **Cross-Environment Same-Account Deduplication:**
+  - Keyless providers (such as `Antigravity`, which omits `email` and `credentialFingerprint`) signed into the same account across multiple linked environments (e.g., local Mac + remote VPS) are automatically matched by their active `resetsAt` window cycle and merged into one entry using the freshest `checkedAt` reading—fixing duplicate `×2` bars in both `/usage` and the right panel.
+- **Prompt Cache Hit `%` & Output `tok/s` Under Context:**
+  - Displays real prompt-cache hit percentage and rolling 5-call generation speed (`tok/s`) across Claude, Codex, OpenCode, and Antigravity right below the `Context` gauge.
+- **Calm System HUD & Live CPU Sparkline:**
+  - Shows a rolling 24-sample inline SVG CPU sparkline from the first sample, compute health indicator dot (`CPU` + `Memory`), and realistic free-space disk warning thresholds (`< 18 GiB` warning, `< 8 GiB` critical) using the stock `HostResourcesSnapshot` RPC.
+- **Sidebar Usage Rings & Recent Models Picker:**
+  - Dual-arc provider quota rings (`top = session`, `bottom = weekly`) in the left sidebar footer and 14-day top-5 **Recent** models at the top of the model picker.
 
 ## Quick Build & Load (macOS)
 
@@ -26,20 +36,6 @@ A zero-chip, high-density telemetry HUD pinned directly beneath the machine head
 3. In the desktop app, open **View → Use Custom Frontend…**, choose `~/.t3/custom-frontend/apps/web/dist`, and click **Trust and Use**.
    *(To revert anytime: **View → Restore Bundled Frontend**.)*
 
-When your desktop app updates, re-run `./scripts/build-custom-frontend.sh` to rebase the patch onto the new `v<version>` tag and rebuild.
+## Credits & License
 
-## Apply with a Coding Agent
-
-```text
-Apply Pulse Panel UI to my checkout of github.com/pingdotgg/t3code on a branch from the release tag matching my installed app version:
-1. Download https://raw.githubusercontent.com/egormiwa3/pulse-panel-ui/main/patches/pulse-panel-ui.patch and verify its diff (touches only apps/web/src/components/chat/).
-2. Apply with `git apply --3way pulse-panel-ui.patch`.
-3. Run `vp i`, `vp run --filter @t3tools/web typecheck`, and `cd apps/web && vp build`.
-4. Tell me the full path to `apps/web/dist` for View → Use Custom Frontend….
-```
-
-- **Tested base tag:** `v0.1.16-nightly.20261211.6042`
-
-## License
-
-MIT
+MIT. Incorporates MIT-licensed token stats and recent-model ordering utilities by `@nihar5hah` and sidebar dual-arc usage rings by `@juliobsz`.
