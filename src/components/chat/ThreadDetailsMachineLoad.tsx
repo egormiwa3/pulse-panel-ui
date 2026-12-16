@@ -10,6 +10,7 @@ import { useGT, plural, part } from "gt-react";
 import { use, useState, useSyncExternalStore } from "react";
 
 import { formatBytes } from "../../lib/formatBytes";
+import { cn } from "../../lib/utils";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { HiddenThreadContext } from "./backgroundThread";
@@ -42,51 +43,79 @@ const GIB = 1024 ** 3;
 const toneOf = (level: HostPressureLevel | undefined): UsageTone =>
   level === "severe" ? "error" : level === "elevated" ? "warning" : null;
 
-function CpuSparkline({
+const TONE_RANK: Record<NonNullable<UsageTone>, number> = { warning: 1, error: 2 };
+
+function worstTone(...tones: readonly UsageTone[]): UsageTone {
+  return tones.reduce<UsageTone>(
+    (worst, tone) =>
+      tone !== null && (worst === null || TONE_RANK[tone] > TONE_RANK[worst]) ? tone : worst,
+    null,
+  );
+}
+
+/** "19.8 / 32.0 GB" when both sides share a unit, "512 MB / 1.00 GB" otherwise. */
+function formatBytesPair(used: number, total: number): string {
+  const usedText = formatBytes(used);
+  const totalText = formatBytes(total);
+  const unit = totalText.slice(totalText.lastIndexOf(" "));
+  return usedText.endsWith(unit)
+    ? `${usedText.slice(0, -unit.length)} / ${totalText}`
+    : `${usedText} / ${totalText}`;
+}
+
+/** Full-width CPU history (0–100%) that stands in for the CPU row's gauge. */
+function CpuTrend({
   points,
   tone,
 }: {
   readonly points: ReadonlyArray<number>;
   readonly tone: UsageTone;
 }) {
-  if (points.length === 0) return null;
   const samples = points.length === 1 ? [points[0]!, points[0]!] : points;
-  const width = 64;
-  const height = 16;
-  const padX = 2;
-  const innerW = width - padX * 2;
-  const step = innerW / Math.max(1, samples.length - 1);
-  const coords = samples.map((pct, idx) => {
-    const x = Number((padX + idx * step).toFixed(1));
-    const clamped = Math.max(0, Math.min(100, pct));
-    const y = Number((height - 2.5 - (clamped / 100) * (height - 5)).toFixed(1));
-    return { x, y };
-  });
+  const width = 100;
+  const height = 18;
+  const step = width / Math.max(1, samples.length - 1);
+  const coords = samples.map((pct, idx) => ({
+    x: idx * step,
+    y: height - 1.5 - (Math.max(0, Math.min(100, pct)) / 100) * (height - 3),
+  }));
   const last = coords.at(-1)!;
-  const linePath = `M ${coords.map((c) => `${c.x},${c.y}`).join(" L ")}`;
-  const areaPath = `${linePath} L ${last.x},${height} L ${coords[0]!.x},${height} Z`;
-  const strokeClass =
-    tone === "error" ? "text-error" : tone === "warning" ? "text-warning" : "text-success";
+  const linePath = `M ${coords.map((c) => `${c.x.toFixed(2)},${c.y.toFixed(2)}`).join(" L ")}`;
+  const areaPath = `${linePath} L ${width},${height} L 0,${height} Z`;
 
   return (
-    <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
+    <span
       aria-hidden
-      className={strokeClass}
+      className={cn(
+        "relative block h-[18px] w-full",
+        tone === "error"
+          ? "text-error"
+          : tone === "warning"
+            ? "text-warning"
+            : "text-foreground/50",
+      )}
     >
-      <path d={areaPath} fill="currentColor" fillOpacity={0.16} />
-      <path
-        d={linePath}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.5}
-        strokeLinecap="round"
-        strokeLinejoin="round"
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        className="absolute inset-0 size-full overflow-visible"
+      >
+        <path d={areaPath} fill="currentColor" fillOpacity={0.14} />
+        <path
+          d={linePath}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+      <span
+        className="absolute right-0 size-1.5 translate-x-1/2 -translate-y-1/2 rounded-full bg-current"
+        style={{ top: `${(last.y / height) * 100}%` }}
       />
-      <circle cx={last.x} cy={last.y} r={2} fill="currentColor" />
-    </svg>
+    </span>
   );
 }
 
@@ -270,21 +299,24 @@ export function ThreadDetailsMachineLoad({
         ? "warning"
         : null);
   const freeDiskBytes = storage?.primary.freeBytes ?? null;
-  const diskTone: UsageTone =
-    toneOf(pressure?.disk) ??
-    (freeDiskBytes !== null && freeDiskBytes < 8 * GIB
+  // Agents need room for worktrees and builds, so under ~32 GB free is worth a glance.
+  const diskTone: UsageTone = worstTone(
+    toneOf(pressure?.disk),
+    freeDiskBytes !== null && freeDiskBytes < 8 * GIB
       ? "error"
-      : freeDiskBytes !== null && freeDiskBytes < 18 * GIB
+      : freeDiskBytes !== null && freeDiskBytes < 32 * GIB
         ? "warning"
-        : null);
-  const computeTone: UsageTone =
-    cpuTone === "error" || memTone === "error"
-      ? "error"
-      : cpuTone === "warning" || memTone === "warning"
-        ? "warning"
-        : null;
+        : null,
+  );
   const sparkPoints = cpuHistory.envId === environmentId ? cpuHistory.points : [];
   const topAgents = pressure?.heaviestAgents.slice(0, 2) ?? [];
+  const cores = gt`${plural(
+    { count: snapshot.cpuCount },
+    {
+      one: part`${{ count: snapshot.cpuCount }} core`,
+      other: part`${{ count: snapshot.cpuCount }} cores`,
+    },
+  )}`;
 
   return (
     <ThreadDetailsSection
@@ -293,101 +325,80 @@ export function ThreadDetailsMachineLoad({
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="flex flex-col gap-1">
-        <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-            <span
-              aria-hidden
-              className={
-                computeTone === "error"
-                  ? "size-2 shrink-0 rounded-full bg-error"
-                  : computeTone === "warning"
-                    ? "size-2 shrink-0 rounded-full bg-warning"
-                    : "size-2 shrink-0 rounded-full bg-success"
-              }
-            />
-            <span className="shrink-0 font-semibold whitespace-nowrap text-foreground/90 tabular-nums">
-              {gt`${plural(
-                { count: snapshot.cpuCount },
-                {
-                  one: part`${{ count: snapshot.cpuCount }} CPU`,
-                  other: part`${{ count: snapshot.cpuCount }} CPUs`,
-                },
-              )}`}
+      <div className="flex flex-col">
+        <UsageRow
+          label={gt({ context: "machine load row label" })`CPU`}
+          hint={cores}
+          fill={cpuPct}
+          tone={cpuTone}
+          meter={
+            cpuPct !== null && sparkPoints.length > 0 ? (
+              <CpuTrend points={sparkPoints} tone={cpuTone} />
+            ) : undefined
+          }
+          value={cpuPct === null ? gt`Unavailable` : `${cpuPct}%`}
+          tooltip={
+            <span className="text-foreground">
+              {rawCpuTone === null
+                ? gt`${plural(
+                    { count: snapshot.cpuCount },
+                    {
+                      one: part`${{ count: snapshot.cpuCount }} CPU`,
+                      other: part`${{ count: snapshot.cpuCount }} CPUs`,
+                    },
+                  )}`
+                : gt`Work waits for a free CPU or for the disk, so agents run slowly.`}
             </span>
-            {memPct !== null ? (
-              <span className="truncate text-muted-foreground tabular-nums">
-                {`· ${gt({ context: "machine load row label" })`Memory`} ${memPct}%`}
-              </span>
-            ) : null}
-          </div>
-          <div className="shrink-0">
-            <CpuSparkline points={sparkPoints} tone={cpuTone} />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
+          }
+        />
+        <UsageRow
+          label={gt({ context: "machine load row label" })`Memory`}
+          fill={memPct}
+          tone={memTone}
+          meta={memPct !== null ? formatBytesPair(usedMemory, snapshot.totalMemoryBytes) : null}
+          value={
+            memPct !== null ? `${memPct}%` : formatBytesPair(usedMemory, snapshot.totalMemoryBytes)
+          }
+          ariaValue={gt`${{ used: formatBytes(usedMemory) }} of ${{ total: formatBytes(snapshot.totalMemoryBytes) }} used`}
+          tooltip={
+            <span className="text-foreground">
+              {pressure?.memory === undefined || pressure.memory === "none"
+                ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
+                : gt`Agents keep waiting while the system frees up memory.`}
+            </span>
+          }
+        />
+        {storage !== null ? (
           <UsageRow
-            label={gt({ context: "machine load row label" })`CPU`}
-            fill={cpuPct}
-            tone={cpuTone}
-            muted
-            value={cpuPct === null ? gt`Unavailable` : `${cpuPct}%`}
+            label={gt({ context: "machine load row label" })`Disk`}
+            fill={storage.primary.usedPercent}
+            tone={diskTone}
+            meta={gt`${{ free: formatBytes(storage.primary.freeBytes) }} free`}
+            value={`${storage.primary.usedPercent}%`}
+            ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
             tooltip={
-              <span className="text-foreground">
-                {rawCpuTone === null
-                  ? gt`${plural(
-                      { count: snapshot.cpuCount },
-                      {
-                        one: part`${{ count: snapshot.cpuCount }} CPU`,
-                        other: part`${{ count: snapshot.cpuCount }} CPUs`,
-                      },
-                    )}`
-                  : gt`Work waits for a free CPU or for the disk, so agents run slowly.`}
-              </span>
+              <DiskTooltip
+                storage={storage}
+                diskPressure={pressure?.disk}
+                pressureFreeBytes={pressure?.diskFreeBytes}
+              />
             }
           />
-          <UsageRow
-            label={gt({ context: "machine load row label" })`Memory`}
-            fill={memPct}
-            tone={memTone}
-            muted
-            value={`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}
-            tooltip={
-              <span className="text-foreground">
-                {pressure?.memory === undefined || pressure.memory === "none"
-                  ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
-                  : gt`Agents keep waiting while the system frees up memory.`}
-              </span>
-            }
-          />
-          {storage !== null ? (
-            <UsageRow
-              label={gt({ context: "machine load row label" })`Disk`}
-              fill={storage.primary.usedPercent}
-              tone={diskTone}
-              muted
-              value={`${formatBytes(storage.primary.usedBytes)} / ${formatBytes(storage.primary.totalBytes)}`}
-              ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
-              tooltip={
-                <DiskTooltip
-                  storage={storage}
-                  diskPressure={pressure?.disk}
-                  pressureFreeBytes={pressure?.diskFreeBytes}
-                />
-              }
-            />
-          ) : null}
-        </div>
+        ) : null}
 
         {topAgents.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-0.5 text-xs tabular-nums">
+          <div className="flex flex-col px-2.5 pt-1 text-xs leading-5 tabular-nums">
             {topAgents.map((agent, idx) => (
               <span
                 key={agent.threadId ?? `${agent.agent}:${idx}`}
-                className="rounded-md bg-secondary/75 px-2 py-0.5 text-muted-foreground"
+                className="flex items-baseline justify-between gap-3"
               >
-                {`${agent.agent} · ${formatBytes(agent.memoryBytes)}${agent.cpuCores !== null ? ` · ${agent.cpuCores.toFixed(1)}c` : ""}`}
+                <span className="min-w-0 truncate text-muted-foreground">{agent.agent}</span>
+                <span className="shrink-0 whitespace-nowrap text-foreground/80">
+                  {agent.cpuCores !== null
+                    ? gt`${{ memory: formatBytes(agent.memoryBytes) }} · ${{ cores: agent.cpuCores.toFixed(1) }} CPU`
+                    : formatBytes(agent.memoryBytes)}
+                </span>
               </span>
             ))}
           </div>

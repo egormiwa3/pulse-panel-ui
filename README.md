@@ -8,16 +8,21 @@ A clean, readable, zero-chip telemetry and quota HUD pinned right beneath the ma
 
 ## What Changes
 
+- **One Aligned Meter Grid Across the Whole Card:**
+  - Every row (quotas, context, machine) puts its label and reading on one line and a full-width gauge below, so all bars start and end at the same edge however long the reading is.
+  - Healthy fills stay quiet gray; only amber/red rows draw the eye.
 - **All-Providers Pooled Quota Matrix (1:1 Parity with `/usage`):**
-  - Displays every active provider family (`Antigravity`, `Codex`, `Claude`, etc.) simultaneously with full-size readable rows, elapsed-window pacing ticks (`|`), clean tier badges (`Pro`, `Max`, `Plus`), and compact reset timers (`↻ 2h 42m`, `↻ 5d 10h`).
-  - Uses `@t3tools/shared/usageLimits` (`displayLimitWindows` + `usageLimitsShowUsed`) so `% left` / `% used` numbers match the `/usage` page to the exact percentage point.
-  - Collapses untouched `100% left` (`0% used`) secondary sub-buckets (such as `Claude / GPT` under `Antigravity`) into a single expandable summary row.
+  - Every active provider family (`Antigravity`, `Codex`, `Claude`, etc.) at once, with elapsed-window pacing ticks (`|`) and clean tier badges (`Pro`, `Max`, `Plus`).
+  - Readings say what they measure (`18% left` / `82% used`), following the `/usage` page's `usageLimitsShowUsed` setting to the exact percentage point.
+  - A fully spent window reads `Out · back in 3d 10h` on a red-tinted track instead of an empty bar.
+  - Reset countdowns sit in the group header when all its windows reset together, and on each row when they differ (e.g. Gemini session vs weekly).
+  - Untouched `100% left` sub-buckets (such as `Claude / GPT` under `Antigravity`) collapse into one expandable row.
 - **Cross-Environment Same-Account Deduplication:**
   - Keyless providers (such as `Antigravity`, which omits `email` and `credentialFingerprint`) signed into the same account across multiple linked environments (e.g., local Mac + remote VPS) are automatically matched by their active `resetsAt` window cycle and merged into one entry using the freshest `checkedAt` reading—fixing duplicate `×2` bars in both `/usage` and the right panel.
-- **Prompt Cache Hit `%` & Output `tok/s` Under Context:**
-  - Displays real prompt-cache hit percentage and rolling 5-call generation speed (`tok/s`) across Claude, Codex, OpenCode, and Antigravity right below the `Context` gauge.
-- **Calm System HUD & Live CPU Sparkline:**
-  - Shows a rolling 24-sample inline SVG CPU sparkline from the first sample, compute health indicator dot (`CPU` + `Memory`), and realistic free-space disk warning thresholds (`< 18 GiB` warning, `< 8 GiB` critical) using the stock `HostResourcesSnapshot` RPC.
+- **Context, Cache Hit `%` & Output `tok/s`:**
+  - `Context` reads `83k / 1M · 8%`, followed by the real prompt-cache hit rate and rolling 5-call generation speed across Claude, Codex, OpenCode, and Antigravity.
+- **Machine Block:**
+  - The CPU row's gauge is a full-width 24-sample trend line; memory reads `19.8 / 32.0 GB · 62%`; disk reads `25 GB free · 95%` and turns amber under 32 GiB free (red under 8 GiB), all from the stock `HostResourcesSnapshot` RPC.
 - **Sidebar Usage Rings & Recent Models Picker:**
   - Dual-arc provider quota rings (`top = session`, `bottom = weekly`) in the left sidebar footer and 14-day top-5 **Recent** models at the top of the model picker.
 

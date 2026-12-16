@@ -204,10 +204,18 @@ index eb1ec0e0..3532d448 100644
                }}
              />
 diff --git a/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx b/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
-index 36c2260c..b366440a 100644
+index 36c2260c..371fef6e 100644
 --- a/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx
-@@ -37,9 +37,59 @@ function readDocumentVisible(): boolean {
+@@ -10,6 +10,7 @@ import { useGT, plural, part } from "gt-react";
+ import { use, useState, useSyncExternalStore } from "react";
+ 
+ import { formatBytes } from "../../lib/formatBytes";
++import { cn } from "../../lib/utils";
+ import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
+ import { serverEnvironment } from "../../state/server";
+ import { HiddenThreadContext } from "./backgroundThread";
+@@ -37,9 +38,87 @@ function readDocumentVisible(): boolean {
  
  const readServerDocumentVisible = () => true;
  
@@ -216,58 +224,86 @@ index 36c2260c..b366440a 100644
  const toneOf = (level: HostPressureLevel | undefined): UsageTone =>
    level === "severe" ? "error" : level === "elevated" ? "warning" : null;
  
-+function CpuSparkline({
++const TONE_RANK: Record<NonNullable<UsageTone>, number> = { warning: 1, error: 2 };
++
++function worstTone(...tones: readonly UsageTone[]): UsageTone {
++  return tones.reduce<UsageTone>(
++    (worst, tone) =>
++      tone !== null && (worst === null || TONE_RANK[tone] > TONE_RANK[worst]) ? tone : worst,
++    null,
++  );
++}
++
++/** "19.8 / 32.0 GB" when both sides share a unit, "512 MB / 1.00 GB" otherwise. */
++function formatBytesPair(used: number, total: number): string {
++  const usedText = formatBytes(used);
++  const totalText = formatBytes(total);
++  const unit = totalText.slice(totalText.lastIndexOf(" "));
++  return usedText.endsWith(unit)
++    ? `${usedText.slice(0, -unit.length)} / ${totalText}`
++    : `${usedText} / ${totalText}`;
++}
++
++/** Full-width CPU history (0–100%) that stands in for the CPU row's gauge. */
++function CpuTrend({
 +  points,
 +  tone,
 +}: {
 +  readonly points: ReadonlyArray<number>;
 +  readonly tone: UsageTone;
 +}) {
-+  if (points.length === 0) return null;
 +  const samples = points.length === 1 ? [points[0]!, points[0]!] : points;
-+  const width = 64;
-+  const height = 16;
-+  const padX = 2;
-+  const innerW = width - padX * 2;
-+  const step = innerW / Math.max(1, samples.length - 1);
-+  const coords = samples.map((pct, idx) => {
-+    const x = Number((padX + idx * step).toFixed(1));
-+    const clamped = Math.max(0, Math.min(100, pct));
-+    const y = Number((height - 2.5 - (clamped / 100) * (height - 5)).toFixed(1));
-+    return { x, y };
-+  });
++  const width = 100;
++  const height = 18;
++  const step = width / Math.max(1, samples.length - 1);
++  const coords = samples.map((pct, idx) => ({
++    x: idx * step,
++    y: height - 1.5 - (Math.max(0, Math.min(100, pct)) / 100) * (height - 3),
++  }));
 +  const last = coords.at(-1)!;
-+  const linePath = `M ${coords.map((c) => `${c.x},${c.y}`).join(" L ")}`;
-+  const areaPath = `${linePath} L ${last.x},${height} L ${coords[0]!.x},${height} Z`;
-+  const strokeClass =
-+    tone === "error" ? "text-error" : tone === "warning" ? "text-warning" : "text-success";
++  const linePath = `M ${coords.map((c) => `${c.x.toFixed(2)},${c.y.toFixed(2)}`).join(" L ")}`;
++  const areaPath = `${linePath} L ${width},${height} L 0,${height} Z`;
 +
 +  return (
-+    <svg
-+      width={width}
-+      height={height}
-+      viewBox={`0 0 ${width} ${height}`}
++    <span
 +      aria-hidden
-+      className={strokeClass}
++      className={cn(
++        "relative block h-[18px] w-full",
++        tone === "error"
++          ? "text-error"
++          : tone === "warning"
++            ? "text-warning"
++            : "text-foreground/50",
++      )}
 +    >
-+      <path d={areaPath} fill="currentColor" fillOpacity={0.16} />
-+      <path
-+        d={linePath}
-+        fill="none"
-+        stroke="currentColor"
-+        strokeWidth={1.5}
-+        strokeLinecap="round"
-+        strokeLinejoin="round"
++      <svg
++        viewBox={`0 0 ${width} ${height}`}
++        preserveAspectRatio="none"
++        className="absolute inset-0 size-full overflow-visible"
++      >
++        <path d={areaPath} fill="currentColor" fillOpacity={0.14} />
++        <path
++          d={linePath}
++          fill="none"
++          stroke="currentColor"
++          strokeWidth={1.5}
++          strokeLinecap="round"
++          strokeLinejoin="round"
++          vectorEffect="non-scaling-stroke"
++        />
++      </svg>
++      <span
++        className="absolute right-0 size-1.5 translate-x-1/2 -translate-y-1/2 rounded-full bg-current"
++        style={{ top: `${(last.y / height) * 100}%` }}
 +      />
-+      <circle cx={last.x} cy={last.y} r={2} fill="currentColor" />
-+    </svg>
++    </span>
 +  );
 +}
 +
  function DiskTooltip({
    storage,
    diskPressure,
-@@ -174,16 +224,68 @@ export function ThreadDetailsMachineLoad({
+@@ -174,16 +253,71 @@ export function ThreadDetailsMachineLoad({
    // stay hidden until a sample newer than the one held when the connection dropped arrives.
    const sample = result._tag === "Success" ? result.value : null;
    const [staleSample, setStaleSample] = useState<typeof sample>(null);
@@ -318,181 +354,115 @@ index 36c2260c..b366440a 100644
 +        ? "warning"
 +        : null);
 +  const freeDiskBytes = storage?.primary.freeBytes ?? null;
-+  const diskTone: UsageTone =
-+    toneOf(pressure?.disk) ??
-+    (freeDiskBytes !== null && freeDiskBytes < 8 * GIB
++  // Agents need room for worktrees and builds, so under ~32 GB free is worth a glance.
++  const diskTone: UsageTone = worstTone(
++    toneOf(pressure?.disk),
++    freeDiskBytes !== null && freeDiskBytes < 8 * GIB
 +      ? "error"
-+      : freeDiskBytes !== null && freeDiskBytes < 18 * GIB
++      : freeDiskBytes !== null && freeDiskBytes < 32 * GIB
 +        ? "warning"
-+        : null);
-+  const computeTone: UsageTone =
-+    cpuTone === "error" || memTone === "error"
-+      ? "error"
-+      : cpuTone === "warning" || memTone === "warning"
-+        ? "warning"
-+        : null;
++        : null,
++  );
 +  const sparkPoints = cpuHistory.envId === environmentId ? cpuHistory.points : [];
 +  const topAgents = pressure?.heaviestAgents.slice(0, 2) ?? [];
++  const cores = gt`${plural(
++    { count: snapshot.cpuCount },
++    {
++      one: part`${{ count: snapshot.cpuCount }} core`,
++      other: part`${{ count: snapshot.cpuCount }} cores`,
++    },
++  )}`;
 +
    return (
      <ThreadDetailsSection
        headingId="thread-details-machine-load-heading"
-@@ -191,63 +293,104 @@ export function ThreadDetailsMachineLoad({
+@@ -191,20 +325,21 @@ export function ThreadDetailsMachineLoad({
        showHeading={false}
        data-thread-details-compact-rows
      >
 -      <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
--        <UsageRow
--          label={gt({ context: "machine load row label" })`CPU`}
++      <div className="flex flex-col">
+         <UsageRow
+           label={gt({ context: "machine load row label" })`CPU`}
 -          fill={snapshot.cpuUtilization === null ? null : percentOf(snapshot.cpuUtilization)}
--          tone={cpuTone}
++          hint={cores}
++          fill={cpuPct}
+           tone={cpuTone}
 -          muted
 -          value={
 -            snapshot.cpuUtilization === null
 -              ? gt`Unavailable`
 -              : `${percentOf(snapshot.cpuUtilization)}%`
--          }
--          tooltip={
--            <span className="text-foreground">
++          meter={
++            cpuPct !== null && sparkPoints.length > 0 ? (
++              <CpuTrend points={sparkPoints} tone={cpuTone} />
++            ) : undefined
+           }
++          value={cpuPct === null ? gt`Unavailable` : `${cpuPct}%`}
+           tooltip={
+             <span className="text-foreground">
 -              {cpuTone === null
--                ? gt`${plural(
--                    { count: snapshot.cpuCount },
--                    {
--                      one: part`${{ count: snapshot.cpuCount }} CPU`,
--                      other: part`${{ count: snapshot.cpuCount }} CPUs`,
--                    },
--                  )}`
--                : gt`Work waits for a free CPU or for the disk, so agents run slowly.`}
--            </span>
--          }
--        />
--        <UsageRow
--          label={gt({ context: "machine load row label" })`Memory`}
++              {rawCpuTone === null
+                 ? gt`${plural(
+                     { count: snapshot.cpuCount },
+                     {
+@@ -218,12 +353,13 @@ export function ThreadDetailsMachineLoad({
+         />
+         <UsageRow
+           label={gt({ context: "machine load row label" })`Memory`}
 -          fill={
 -            snapshot.totalMemoryBytes > 0 ? percentOf(usedMemory / snapshot.totalMemoryBytes) : null
--          }
++          fill={memPct}
++          tone={memTone}
++          meta={memPct !== null ? formatBytesPair(usedMemory, snapshot.totalMemoryBytes) : null}
++          value={
++            memPct !== null ? `${memPct}%` : formatBytesPair(usedMemory, snapshot.totalMemoryBytes)
+           }
 -          tone={toneOf(pressure?.memory)}
 -          muted
 -          value={`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}
--          tooltip={
--            <span className="text-foreground">
--              {pressure?.memory === undefined || pressure.memory === "none"
--                ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
--                : gt`Agents keep waiting while the system frees up memory.`}
-+      <div className="flex flex-col gap-1">
-+        <div className="flex items-center justify-between gap-2 px-2.5 pb-0.5">
-+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-+            <span
-+              aria-hidden
-+              className={
-+                computeTone === "error"
-+                  ? "size-2 shrink-0 rounded-full bg-error"
-+                  : computeTone === "warning"
-+                    ? "size-2 shrink-0 rounded-full bg-warning"
-+                    : "size-2 shrink-0 rounded-full bg-success"
-+              }
-+            />
-+            <span className="shrink-0 font-semibold whitespace-nowrap text-foreground/90 tabular-nums">
-+              {gt`${plural(
-+                { count: snapshot.cpuCount },
-+                {
-+                  one: part`${{ count: snapshot.cpuCount }} CPU`,
-+                  other: part`${{ count: snapshot.cpuCount }} CPUs`,
-+                },
-+              )}`}
-             </span>
--          }
--        />
--        {storage !== null ? (
-+            {memPct !== null ? (
-+              <span className="truncate text-muted-foreground tabular-nums">
-+                {`· ${gt({ context: "machine load row label" })`Memory`} ${memPct}%`}
-+              </span>
-+            ) : null}
-+          </div>
-+          <div className="shrink-0">
-+            <CpuSparkline points={sparkPoints} tone={cpuTone} />
-+          </div>
-+        </div>
-+
-+        <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
++          ariaValue={gt`${{ used: formatBytes(usedMemory) }} of ${{ total: formatBytes(snapshot.totalMemoryBytes) }} used`}
+           tooltip={
+             <span className="text-foreground">
+               {pressure?.memory === undefined || pressure.memory === "none"
+@@ -236,9 +372,9 @@ export function ThreadDetailsMachineLoad({
            <UsageRow
--            label={gt({ context: "machine load row label" })`Disk`}
--            fill={storage.primary.usedPercent}
+             label={gt({ context: "machine load row label" })`Disk`}
+             fill={storage.primary.usedPercent}
 -            tone={toneOf(pressure?.disk)}
-+            label={gt({ context: "machine load row label" })`CPU`}
-+            fill={cpuPct}
-+            tone={cpuTone}
-             muted
+-            muted
 -            value={`${formatBytes(storage.primary.usedBytes)} / ${formatBytes(storage.primary.totalBytes)}`}
--            ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
-+            value={cpuPct === null ? gt`Unavailable` : `${cpuPct}%`}
++            tone={diskTone}
++            meta={gt`${{ free: formatBytes(storage.primary.freeBytes) }} free`}
++            value={`${storage.primary.usedPercent}%`}
+             ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
              tooltip={
--              <DiskTooltip
--                storage={storage}
--                diskPressure={pressure?.disk}
--                pressureFreeBytes={pressure?.diskFreeBytes}
--              />
-+              <span className="text-foreground">
-+                {rawCpuTone === null
-+                  ? gt`${plural(
-+                      { count: snapshot.cpuCount },
-+                      {
-+                        one: part`${{ count: snapshot.cpuCount }} CPU`,
-+                        other: part`${{ count: snapshot.cpuCount }} CPUs`,
-+                      },
-+                    )}`
-+                  : gt`Work waits for a free CPU or for the disk, so agents run slowly.`}
-+              </span>
+               <DiskTooltip
+@@ -249,6 +385,24 @@ export function ThreadDetailsMachineLoad({
              }
            />
-+          <UsageRow
-+            label={gt({ context: "machine load row label" })`Memory`}
-+            fill={memPct}
-+            tone={memTone}
-+            muted
-+            value={`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}
-+            tooltip={
-+              <span className="text-foreground">
-+                {pressure?.memory === undefined || pressure.memory === "none"
-+                  ? gt`${{ available: formatBytes(snapshot.availableMemoryBytes) }} available`
-+                  : gt`Agents keep waiting while the system frees up memory.`}
-+              </span>
-+            }
-+          />
-+          {storage !== null ? (
-+            <UsageRow
-+              label={gt({ context: "machine load row label" })`Disk`}
-+              fill={storage.primary.usedPercent}
-+              tone={diskTone}
-+              muted
-+              value={`${formatBytes(storage.primary.usedBytes)} / ${formatBytes(storage.primary.totalBytes)}`}
-+              ariaValue={gt`${{ used: formatBytes(storage.primary.usedBytes) }} of ${{ total: formatBytes(storage.primary.totalBytes) }} used, ${{ free: formatBytes(storage.primary.freeBytes) }} free`}
-+              tooltip={
-+                <DiskTooltip
-+                  storage={storage}
-+                  diskPressure={pressure?.disk}
-+                  pressureFreeBytes={pressure?.diskFreeBytes}
-+                />
-+              }
-+            />
-+          ) : null}
-+        </div>
+         ) : null}
 +
 +        {topAgents.length > 0 ? (
-+          <div className="flex flex-wrap items-center gap-1.5 px-2.5 pt-0.5 text-xs tabular-nums">
++          <div className="flex flex-col px-2.5 pt-1 text-xs leading-5 tabular-nums">
 +            {topAgents.map((agent, idx) => (
 +              <span
 +                key={agent.threadId ?? `${agent.agent}:${idx}`}
-+                className="rounded-md bg-secondary/75 px-2 py-0.5 text-muted-foreground"
++                className="flex items-baseline justify-between gap-3"
 +              >
-+                {`${agent.agent} · ${formatBytes(agent.memoryBytes)}${agent.cpuCores !== null ? ` · ${agent.cpuCores.toFixed(1)}c` : ""}`}
++                <span className="min-w-0 truncate text-muted-foreground">{agent.agent}</span>
++                <span className="shrink-0 whitespace-nowrap text-foreground/80">
++                  {agent.cpuCores !== null
++                    ? gt`${{ memory: formatBytes(agent.memoryBytes) }} · ${{ cores: agent.cpuCores.toFixed(1) }} CPU`
++                    : formatBytes(agent.memoryBytes)}
++                </span>
 +              </span>
 +            ))}
 +          </div>
-         ) : null}
++        ) : null}
        </div>
      </ThreadDetailsSection>
+   );
 diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
 index d166c8cb..fe630db1 100644
 --- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
@@ -510,7 +480,7 @@ index d166c8cb..fe630db1 100644
            machineLoad: visible.machineLoad ? (
              <ThreadDetailsMachineLoad environmentId={props.environmentId} />
 diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
-index 773b66a6..cd80e639 100644
+index 773b66a6..08991c74 100644
 --- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
 @@ -1,44 +1,50 @@
@@ -574,7 +544,7 @@ index 773b66a6..cd80e639 100644
  
  const PACE_LABEL: Record<LimitPace, string> = {
    ahead: msg("Ahead of pace"),
-@@ -52,30 +58,197 @@ export interface ThreadDetailsUsageInput {
+@@ -52,30 +58,237 @@ export interface ThreadDetailsUsageInput {
    readonly providers: readonly ServerProvider[];
    readonly sources: UsageLimitSourceSnapshots;
    readonly contextWindow: ContextWindowSnapshot | null;
@@ -592,6 +562,61 @@ index 773b66a6..cd80e639 100644
  }
  
 -/** The selected provider's limit windows. Each row reads as room left and opens the usage page. */
++interface LimitReading {
++  readonly exhausted: boolean;
++  readonly value: string;
++  readonly unit: string | null;
++  readonly meta: string | null;
++}
++
++/** What a quota row prints: "18% left" (plus "↻ 3d 10h" when asked), or "Out · back in 3d 10h". */
++function limitReading({
++  left,
++  showUsed,
++  resetIn,
++  resetBadge = resetIn,
++  showReset,
++  gt,
++}: {
++  readonly left: number;
++  readonly showUsed: boolean;
++  readonly resetIn: string | null;
++  readonly resetBadge?: string | null;
++  readonly showReset: boolean;
++  readonly gt: ReturnType<typeof useGT>;
++}): LimitReading {
++  if (Math.round(left) <= 0) {
++    return {
++      exhausted: true,
++      value: gt({ context: "usage limit fully spent" })`Out`,
++      unit: resetIn ? `· ${gt`back in ${{ duration: resetIn }}`}` : null,
++      meta: null,
++    };
++  }
++  return {
++    exhausted: false,
++    value: `${Math.round(usageLimitDisplayPercent(left, showUsed))}%`,
++    unit: showUsed
++      ? gt({ context: "usage limit percent suffix" })`used`
++      : gt({ context: "usage limit percent suffix" })`left`,
++    meta: showReset && resetBadge ? `↻ ${resetBadge}` : null,
++  };
++}
++
++/** Countdown to the window's next reset; pooled windows also say how much that reset restores. */
++function poolResetBadge(
++  window: LimitPoolWindow,
++  now: number,
++  m: ReturnType<typeof useMessages>,
++): string | null {
++  const next = nextPoolReset(window, now);
++  if (!next || next.at <= now) return null;
++  const duration = formatDuration(next.at - now, m);
++  return window.members.length > 1 && next.restoresPercent > 0
++    ? `+${next.restoresPercent}% · ${duration}`
++    : duration;
++}
++
 +function driverFamilyName(driver: ServerProvider["driver"]): string {
 +  const raw = providerClients.get(driver)?.label ?? String(driver);
 +  return raw.replace(/\s+Code$/i, "");
@@ -664,13 +689,11 @@ index 773b66a6..cd80e639 100644
 +interface PooledBucketGroup {
 +  readonly key: string;
 +  readonly bucketTitle: string | null;
-+  readonly nextResetAt: number | null;
-+  readonly nextRestoresPercent: number | null;
 +  readonly isUntouched: boolean;
 +  readonly windows: readonly LimitPoolWindow[];
 +}
 +
-+function groupPooledWindows(pool: LimitPool, now: number): readonly PooledBucketGroup[] {
++function groupPooledWindows(pool: LimitPool): readonly PooledBucketGroup[] {
 +  const ordered = displayLimitWindows(pool);
 +  if (ordered.length === 0) return [];
 +
@@ -689,24 +712,11 @@ index 773b66a6..cd80e639 100644
 +
 +  const groups: PooledBucketGroup[] = [];
 +  for (const [bucket, bucketWindows] of byBucket) {
-+    let nextResetAt: number | null = null;
-+    let nextRestoresPercent: number | null = null;
-+
-+    for (const win of bucketWindows) {
-+      const next = nextPoolReset(win, now);
-+      if (next && next.at > now && (nextResetAt === null || next.at < nextResetAt)) {
-+        nextResetAt = next.at;
-+        nextRestoresPercent = win.members.length > 1 ? next.restoresPercent : null;
-+      }
-+    }
-+
 +    const isUntouched = bucketWindows.every((win) => Math.round(win.remainingPercent) >= 100);
 +
 +    groups.push({
 +      key: `${pool.driver}:${bucket}`,
 +      bucketTitle: bucket.length > 0 ? bucket : null,
-+      nextResetAt,
-+      nextRestoresPercent,
 +      isUntouched,
 +      windows: bucketWindows,
 +    });
@@ -780,7 +790,7 @@ index 773b66a6..cd80e639 100644
  
    return (
      <ThreadDetailsSection
-@@ -84,53 +257,402 @@ export function ThreadDetailsUsage({
+@@ -84,53 +297,431 @@ export function ThreadDetailsUsage({
        showHeading={false}
        data-thread-details-compact-rows
      >
@@ -869,7 +879,7 @@ index 773b66a6..cd80e639 100644
 +  const [collapsed, setCollapsed] = useState(false);
 +  const [expandedIdleKeys, setExpandedIdleKeys] = useState<ReadonlySet<string>>(() => new Set());
 +  const familyName = driverFamilyName(pool.driver);
-+  const groups = groupPooledWindows(pool, now);
++  const groups = groupPooledWindows(pool);
 +  if (groups.length === 0) return null;
 +
 +  const accountCount = pool.accounts.length;
@@ -877,18 +887,21 @@ index 773b66a6..cd80e639 100644
 +  const singleGroup = groups.length === 1 && groups[0]!.bucketTitle === null ? groups[0]! : null;
 +  const primaryWin = groups[0]?.windows[0];
 +  const primaryDisplayPct = primaryWin
-+    ? usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed)
++    ? Math.round(usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed))
 +    : null;
++  const unit = showUsed
++    ? gt({ context: "usage limit percent suffix" })`used`
++    : gt({ context: "usage limit percent suffix" })`left`;
 +
-+  const formatResetBadge = (at: number | null, restoresPct: number | null) => {
-+    if (at === null || at <= now) return null;
-+    const dur = formatDuration(at - now, m);
-+    return restoresPct !== null && restoresPct > 0 ? `+${restoresPct}% · ${dur}` : dur;
++  // A group whose windows all reset together shows one countdown in its header; otherwise
++  // (Gemini's session and weekly windows, say) every row carries its own.
++  const sharedResetOf = (group: PooledBucketGroup): string | null | undefined => {
++    if (group !== singleGroup && group.bucketTitle === null) return undefined;
++    const badges = new Set(group.windows.flatMap((win) => poolResetBadge(win, now, m) ?? []));
++    if (badges.size > 1) return undefined;
++    return [...badges][0] ?? null;
 +  };
-+
-+  const headerReset = singleGroup
-+    ? formatResetBadge(singleGroup.nextResetAt, singleGroup.nextRestoresPercent)
-+    : null;
++  const headerReset = singleGroup ? (sharedResetOf(singleGroup) ?? null) : null;
 +
 +  const toggleIdleGroup = (key: string) => {
 +    setExpandedIdleKeys((prev) => {
@@ -918,7 +931,11 @@ index 773b66a6..cd80e639 100644
 +            {familyName}
 +          </span>
 +          {isActive ? (
-+            <span className="size-2 shrink-0 rounded-full bg-success" aria-hidden />
++            <span
++              role="img"
++              aria-label={gt`Used by this thread`}
++              className="size-2 shrink-0 rounded-full bg-success"
++            />
 +          ) : null}
 +          {accountCount > 1 ? (
 +            <span className="shrink-0 rounded-md bg-secondary/80 px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
@@ -935,6 +952,7 @@ index 773b66a6..cd80e639 100644
 +          {collapsed && primaryDisplayPct !== null ? (
 +            <span className="text-xs font-semibold text-muted-foreground tabular-nums">
 +              {`${primaryDisplayPct}%`}
++              <span className="ms-1 font-normal">{unit}</span>
 +            </span>
 +          ) : headerReset ? (
 +            <span className="text-xs text-muted-foreground tabular-nums">{`↻ ${headerReset}`}</span>
@@ -952,10 +970,8 @@ index 773b66a6..cd80e639 100644
 +      {!collapsed ? (
 +        <div className="flex flex-col gap-2">
 +          {groups.map((group) => {
-+            const groupReset =
-+              group.bucketTitle !== null
-+                ? formatResetBadge(group.nextResetAt, group.nextRestoresPercent)
-+                : null;
++            const sharedReset = sharedResetOf(group);
++            const groupReset = group.bucketTitle !== null ? (sharedReset ?? null) : null;
 +            const collapseIdle =
 +              group.isUntouched &&
 +              groups.length > 1 &&
@@ -978,7 +994,10 @@ index 773b66a6..cd80e639 100644
 +                    />
 +                    <span className="truncate font-medium">{group.bucketTitle}</span>
 +                  </span>
-+                  <span className="shrink-0 font-semibold tabular-nums">{`${idlePct}%`}</span>
++                  <span className="shrink-0 font-semibold tabular-nums">
++                    {`${idlePct}%`}
++                    <span className="ms-1 font-normal">{unit}</span>
++                  </span>
 +                </button>
 +              );
 +            }
@@ -1014,13 +1033,14 @@ index 773b66a6..cd80e639 100644
 +                  </div>
 +                ) : null}
 +
-+                <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++                <div className="flex flex-col">
 +                  {group.windows.map((win) => (
 +                    <PooledWindowRow
 +                      key={`${group.key}:${win.id}`}
 +                      label={splitBucketAndWindowLabel(win, gt).rowLabel}
 +                      window={win}
 +                      showUsed={showUsed}
++                      showReset={sharedReset === undefined}
 +                      now={now}
 +                    />
 +                  ))}
@@ -1038,11 +1058,14 @@ index 773b66a6..cd80e639 100644
 +  label,
 +  window,
 +  showUsed,
++  showReset,
 +  now,
 +}: {
 +  readonly label: string;
 +  readonly window: LimitPoolWindow;
 +  readonly showUsed: boolean;
++  /** False when the group header already shows this window's reset countdown. */
++  readonly showReset: boolean;
 +  readonly now: number;
 +}) {
 +  const gt = useGT();
@@ -1082,6 +1105,14 @@ index 773b66a6..cd80e639 100644
 +      : null,
 +    sourceLabels.length > 0 ? gt`From ${{ sources: sourceLabels.join(", ") }}` : null,
 +  ].filter((detail): detail is string => detail !== null);
++  const reading = limitReading({
++    left,
++    showUsed,
++    resetIn: reset?.duration ?? null,
++    resetBadge: poolResetBadge(window, now, m),
++    showReset,
++    gt,
++  });
 +
 +  return (
 +    <UsageRow
@@ -1089,11 +1120,13 @@ index 773b66a6..cd80e639 100644
 +      fill={displayed}
 +      tone={limitTone(left, window.pace)}
 +      tick={
-+        window.paceRemainingPercent === null
++        reading.exhausted || window.paceRemainingPercent === null
 +          ? null
 +          : usageLimitDisplayPercent(window.paceRemainingPercent, showUsed)
 +      }
-+      value={`${displayed}%`}
++      value={reading.value}
++      unit={reading.unit}
++      meta={reading.meta}
 +      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
 +      description={details}
 +      opensUsage
@@ -1137,7 +1170,7 @@ index 773b66a6..cd80e639 100644
 +  return (
 +    <div className={cn("flex flex-col gap-1", separated && "border-t border-border/55 pt-2.5")}>
 +      <span className="truncate px-2.5 text-sm font-semibold text-foreground">{label}</span>
-+      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++      <div className="flex flex-col">
 +        {windows.map((win) => (
 +          <HttpWindowRow
 +            key={win.id}
@@ -1175,6 +1208,8 @@ index 773b66a6..cd80e639 100644
 +  const timeLeft = paceRemainingPercent(window, now);
 +  const tone = limitTone(left, pace);
 +  const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
++  const resetIn = window.resetsAt && resetsAt > now ? formatDuration(resetsAt - now, m) : null;
++  const reading = limitReading({ left, showUsed, resetIn, showReset: true, gt });
 +
 +  const details = [
 +    pace && timeLeft !== null
@@ -1190,8 +1225,12 @@ index 773b66a6..cd80e639 100644
 +      label={label}
 +      fill={displayed}
 +      tone={tone}
-+      tick={timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)}
-+      value={`${displayed}%`}
++      tick={
++        reading.exhausted || timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)
++      }
++      value={reading.value}
++      unit={reading.unit}
++      meta={reading.meta}
 +      ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
 +      description={details}
 +      opensUsage
@@ -1214,7 +1253,7 @@ index 773b66a6..cd80e639 100644
  }
  
  /** Limits that need T3 to read the agent's sign-in, which the user has not allowed yet. */
-@@ -148,21 +670,18 @@ function UsageAccessRow({
+@@ -148,21 +739,18 @@ function UsageAccessRow({
    const canAnswer = useEnvironmentScope(environmentId, AuthProvidersManageScope);
    const provider = providers.find((entry) => entry.instanceId === instanceId);
    if (provider === undefined) return null;
@@ -1246,7 +1285,7 @@ index 773b66a6..cd80e639 100644
        </div>
        {open ? (
          <UsageAccessDialog
-@@ -181,8 +700,14 @@ function UsageAccessRow({
+@@ -181,8 +769,14 @@ function UsageAccessRow({
    );
  }
  
@@ -1263,10 +1302,15 @@ index 773b66a6..cd80e639 100644
    const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
    const used =
      maxTokens !== null && usage.usedPercentage !== null
-@@ -198,6 +723,37 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+@@ -197,7 +791,36 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+   const m = useMessages();
    const locale = useLocale();
    const formattingLocale = useFormattingLocale();
-   const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
+-  const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
++  // "1m" reads as minutes in a panel full of countdowns, so millions print as "1M".
++  const formatTokens = (value: number | null) =>
++    formatContextWindowTokens(value, formattingLocale).replace(/m$/, "M");
++  const usedTokens = formatTokens(usage.usedTokens);
 +
 +  const fallbackCachePct =
 +    usage.lastInputTokens != null &&
@@ -1291,45 +1335,69 @@ index 773b66a6..cd80e639 100644
 +  const rawSpeed = stats?.tokensPerSecond ?? fallbackSpeed;
 +  const speed = rawSpeed !== null && rawSpeed > 0 ? Math.round(rawSpeed) : null;
 +
-+  const valueText =
-+    maxTokens !== null
-+      ? used !== null
-+        ? `${used}% · ${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
-+        : `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
-+      : usedTokens;
++  const tokensText = maxTokens !== null ? `${usedTokens} / ${formatTokens(maxTokens)}` : usedTokens;
 +
    return (
      <ThreadDetailsSection
        headingId="thread-details-context-heading"
-@@ -205,18 +761,14 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+@@ -205,18 +828,14 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
        showHeading={false}
        data-thread-details-compact-rows
      >
 -      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
-+      <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-3 text-xs">
++      <div className="flex flex-col">
          <UsageRow
            label={gt({ context: "context window row label" })`Context`}
            fill={used}
            tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
            tick={tick}
-           muted
+-          muted
 -          value={
 -            maxTokens !== null
 -              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
 -              : usedTokens
 -          }
-+          value={valueText}
++          meta={used !== null ? tokensText : null}
++          value={used !== null ? `${used}%` : tokensText}
            ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
            tooltip={
              <>
-@@ -238,131 +790,41 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
+@@ -238,164 +857,130 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
              </>
            }
          />
--      </div>
--    </ThreadDetailsSection>
--  );
--}
++
++        {cachePct !== null ? (
++          <UsageRow
++            label={gt({ context: "prompt cache hit rate row label" })`Cache hit`}
++            fill={cachePct}
++            tone={null}
++            value={`${cachePct}%`}
++            tooltip={
++              <span className="text-foreground">
++                {gt`Share of the latest request's input read from the prompt cache`}
++              </span>
++            }
++          />
++        ) : null}
++
++        {speed !== null ? (
++          <UsageRow
++            label={gt({ context: "model output speed row label" })`Speed`}
++            fill={null}
++            tone={null}
++            value={gt`${{ speed }} tok/s`}
++            tooltip={
++              <span className="text-foreground">
++                {gt`Output tokens per second over the last 5 model responses`}
++              </span>
++            }
++          />
++        ) : null}
+       </div>
+     </ThreadDetailsSection>
+   );
+ }
  
 -function LimitRow({
 -  window,
@@ -1384,21 +1452,13 @@ index 773b66a6..cd80e639 100644
 -      }
 -    />
 -  );
--}
-+        {cachePct !== null ? (
-+          <UsageRow
-+            label={gt({ context: "prompt cache hit rate row label" })`Cache`}
-+            fill={cachePct}
-+            tone={null}
-+            muted
-+            value={`${cachePct}%`}
-+            tooltip={
-+              <span className="text-foreground">
-+                {gt`Share of the latest request's input read from the prompt cache`}
-+              </span>
-+            }
-+          />
-+        ) : null}
++function toneTextClass(tone: UsageTone): string | null {
++  return tone === "error"
++    ? "text-error-foreground"
++    : tone === "warning"
++      ? "text-warning-foreground"
++      : null;
+ }
  
 -function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly now: number }) {
 -  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
@@ -1428,7 +1488,18 @@ index 773b66a6..cd80e639 100644
 -      : null,
 -    sourceLabels.length > 0 ? gt`From ${{ sources: sourceLabels.join(", ") }}` : null,
 -  ].filter((detail) => detail !== null);
--  return (
++/** Full-width gauge; healthy fills stay quiet so only warnings draw the eye. */
++function UsageGauge({
++  fill,
++  tone,
++  tick,
++}: {
++  readonly fill: number;
++  readonly tone: UsageTone;
++  readonly tick: number | null;
++}) {
++  const drained = fill <= 0 && tone === "error";
+   return (
 -    <UsageRow
 -      label={window.label}
 -      fill={displayed}
@@ -1461,112 +1532,160 @@ index 773b66a6..cd80e639 100644
 -        </>
 -      }
 -    />
-+        {speed !== null ? (
-+          <UsageRow
-+            label={gt({ context: "model output speed row label" })`Speed`}
-+            fill={null}
-+            tone={null}
-+            value={gt`${{ speed }} tok/s`}
-+            tooltip={
-+              <span className="text-foreground">
-+                {gt`Output tokens per second over the last 5 model responses`}
-+              </span>
-+            }
-+          />
-+        ) : null}
-+      </div>
-+    </ThreadDetailsSection>
++    <span
++      aria-hidden
++      className={cn(
++        "relative block h-1.5 w-full rounded-full",
++        drained ? "bg-error/25" : "bg-muted-foreground/20 dark:bg-white/15",
++      )}
++    >
++      {fill > 0 ? (
++        <span
++          className={cn(
++            "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
++            tone === "error" ? "bg-error" : tone === "warning" ? "bg-warning" : "bg-foreground/45",
++          )}
++          style={{ width: `max(${Math.min(100, fill)}%, 4px)` }}
++        />
++      ) : null}
++      {tick !== null ? (
++        <span
++          className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
++          style={{ left: `clamp(0.75px, ${tick}%, calc(100% - 0.75px))` }}
++        />
++      ) : null}
++    </span>
    );
  }
  
 -/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page. */
-+/** One label, gauge bar, and value row; hovering opens the details tooltip. */
++/**
++ * One meter: label and value on the top line, a full-width gauge (or a custom `meter`) below,
++ * so every section of the card shares the same bar start and end. Hovering opens the tooltip.
++ */
  export function UsageRow({
    label,
++  hint = null,
    fill,
-@@ -376,14 +838,11 @@ export function UsageRow({
+   tone,
+   tick = null,
+   value,
++  unit = null,
++  meta = null,
++  meter,
+   ariaValue = value,
+   description = [],
+   tooltip,
+-  muted = false,
    opensUsage = false,
  }: {
    readonly label: string;
 -  /** Bar fill from 0 to 100. Null hides the bar. */
++  /** Quiet qualifier after the label, e.g. "10 cores". */
++  readonly hint?: string | null;
    readonly fill: number | null;
    readonly tone: UsageTone;
 -  /** A marker on the bar, from 0 to 100. */
    readonly tick?: number | null;
    readonly value: string;
++  /** Word after the value that says what it measures, e.g. "left". */
++  readonly unit?: string | null;
++  /** Secondary reading before the value, e.g. a reset countdown or "25 GB free". */
++  readonly meta?: string | null;
++  /** Replaces the gauge, e.g. with a CPU trend line. */
++  readonly meter?: ReactNode;
    readonly ariaValue?: string;
 -  /** Tooltip details a screen reader announces after the row's name. */
    readonly description?: readonly string[];
    readonly tooltip: ReactNode;
-   readonly muted?: boolean;
-@@ -395,7 +854,7 @@ export function UsageRow({
+-  readonly muted?: boolean;
+   readonly opensUsage?: boolean;
+ }) {
+   const gt = useGT();
+   const descriptionId = useId();
++  const toneText = toneTextClass(tone);
+   const rowProps = {
      "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
      "aria-describedby": description.length > 0 ? descriptionId : undefined,
      className: cn(
 -      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
-+      "col-span-3 grid h-7 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
++      "flex min-h-7 flex-col justify-center gap-1 rounded-lg px-2.5 py-1 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
        opensUsage
          ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
          : "cursor-default",
-@@ -408,30 +867,30 @@ export function UsageRow({
+@@ -408,58 +993,35 @@ export function UsageRow({
            opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
          }
        >
 -        <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
-+        <span className="max-w-32 truncate text-xs text-muted-foreground group-hover:text-foreground">
-           {label}
-         </span>
-         {fill !== null ? (
+-          {label}
+-        </span>
+-        {fill !== null ? (
 -          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
-+          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/15">
-             {fill > 0 ? (
-               <span
-                 className={cn(
+-            {fill > 0 ? (
+-              <span
+-                className={cn(
 -                  "absolute inset-y-0 left-0 rounded-full",
-+                  "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
-                   tone === "error"
-                     ? "bg-error"
-                     : tone === "warning"
-                       ? "bg-warning"
-                       : muted
+-                  tone === "error"
+-                    ? "bg-error"
+-                    : tone === "warning"
+-                      ? "bg-warning"
+-                      : muted
 -                        ? "bg-muted-foreground"
 -                        : "bg-foreground/80",
-+                        ? "bg-foreground/85"
-+                        : "bg-foreground/90",
-                 )}
+-                )}
 -                style={{ width: `max(${fill}%, 6px)` }}
-+                style={{ width: `max(${fill}%, 4px)` }}
-               />
-             ) : null}
-             {tick !== null ? (
-               <span
-                 aria-hidden
+-              />
+-            ) : null}
+-            {tick !== null ? (
+-              <span
+-                aria-hidden
 -                className="absolute -top-[3px] h-[9px] w-px -translate-x-1/2 bg-foreground/75"
-+                className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/85"
-                 style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
-               />
-             ) : null}
-@@ -439,16 +898,15 @@ export function UsageRow({
-         ) : null}
-         <span
-           className={cn(
+-                style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
+-              />
+-            ) : null}
++        <span className="flex min-w-0 items-baseline justify-between gap-3 text-xs leading-4">
++          <span className="min-w-0 truncate text-muted-foreground group-hover:text-foreground">
++            {label}
++            {hint ? <span className="text-muted-foreground/70">{` · ${hint}`}</span> : null}
++          </span>
++          <span className="flex shrink-0 items-baseline gap-2 whitespace-nowrap tabular-nums">
++            {meta ? <span className="text-muted-foreground">{meta}</span> : null}
++            <span className={cn("font-semibold", toneText ?? "text-foreground")}>
++              {value}
++              {unit ? (
++                <span
++                  className={cn(
++                    "ms-1 font-normal",
++                    toneText ? "opacity-75" : "text-muted-foreground",
++                  )}
++                >
++                  {unit}
++                </span>
++              ) : null}
++            </span>
+           </span>
+-        ) : null}
+-        <span
+-          className={cn(
 -            // Text-only rows span the bar column so they never widen the shared value column.
 -            "text-end font-medium whitespace-nowrap tabular-nums",
-+            "text-end text-xs font-semibold whitespace-nowrap tabular-nums",
-             fill === null && "col-span-2",
-             tone === "error"
-               ? "text-error-foreground"
-               : tone === "warning"
-                 ? "text-warning-foreground"
-                 : fill === null
+-            fill === null && "col-span-2",
+-            tone === "error"
+-              ? "text-error-foreground"
+-              : tone === "warning"
+-                ? "text-warning-foreground"
+-                : fill === null
 -                  ? "text-muted-foreground"
 -                  : "text-foreground/80",
-+                  ? "text-foreground/85"
-+                  : "text-foreground/90",
-           )}
-         >
-           {value}
-@@ -459,7 +917,6 @@ export function UsageRow({
+-          )}
+-        >
+-          {value}
+         </span>
++        {meter ?? (fill !== null ? <UsageGauge fill={fill} tone={tone} tick={tick} /> : null)}
+         {description.length > 0 ? (
+           <span id={descriptionId} hidden>
+             {description.join(". ")}
            </span>
          ) : null}
        </TooltipTrigger>

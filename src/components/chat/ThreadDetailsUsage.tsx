@@ -69,6 +69,61 @@ function limitTone(left: number, pace: LimitPace | null = null): UsageTone {
   return null;
 }
 
+interface LimitReading {
+  readonly exhausted: boolean;
+  readonly value: string;
+  readonly unit: string | null;
+  readonly meta: string | null;
+}
+
+/** What a quota row prints: "18% left" (plus "↻ 3d 10h" when asked), or "Out · back in 3d 10h". */
+function limitReading({
+  left,
+  showUsed,
+  resetIn,
+  resetBadge = resetIn,
+  showReset,
+  gt,
+}: {
+  readonly left: number;
+  readonly showUsed: boolean;
+  readonly resetIn: string | null;
+  readonly resetBadge?: string | null;
+  readonly showReset: boolean;
+  readonly gt: ReturnType<typeof useGT>;
+}): LimitReading {
+  if (Math.round(left) <= 0) {
+    return {
+      exhausted: true,
+      value: gt({ context: "usage limit fully spent" })`Out`,
+      unit: resetIn ? `· ${gt`back in ${{ duration: resetIn }}`}` : null,
+      meta: null,
+    };
+  }
+  return {
+    exhausted: false,
+    value: `${Math.round(usageLimitDisplayPercent(left, showUsed))}%`,
+    unit: showUsed
+      ? gt({ context: "usage limit percent suffix" })`used`
+      : gt({ context: "usage limit percent suffix" })`left`,
+    meta: showReset && resetBadge ? `↻ ${resetBadge}` : null,
+  };
+}
+
+/** Countdown to the window's next reset; pooled windows also say how much that reset restores. */
+function poolResetBadge(
+  window: LimitPoolWindow,
+  now: number,
+  m: ReturnType<typeof useMessages>,
+): string | null {
+  const next = nextPoolReset(window, now);
+  if (!next || next.at <= now) return null;
+  const duration = formatDuration(next.at - now, m);
+  return window.members.length > 1 && next.restoresPercent > 0
+    ? `+${next.restoresPercent}% · ${duration}`
+    : duration;
+}
+
 function driverFamilyName(driver: ServerProvider["driver"]): string {
   const raw = providerClients.get(driver)?.label ?? String(driver);
   return raw.replace(/\s+Code$/i, "");
@@ -141,13 +196,11 @@ function splitBucketAndWindowLabel(
 interface PooledBucketGroup {
   readonly key: string;
   readonly bucketTitle: string | null;
-  readonly nextResetAt: number | null;
-  readonly nextRestoresPercent: number | null;
   readonly isUntouched: boolean;
   readonly windows: readonly LimitPoolWindow[];
 }
 
-function groupPooledWindows(pool: LimitPool, now: number): readonly PooledBucketGroup[] {
+function groupPooledWindows(pool: LimitPool): readonly PooledBucketGroup[] {
   const ordered = displayLimitWindows(pool);
   if (ordered.length === 0) return [];
 
@@ -166,24 +219,11 @@ function groupPooledWindows(pool: LimitPool, now: number): readonly PooledBucket
 
   const groups: PooledBucketGroup[] = [];
   for (const [bucket, bucketWindows] of byBucket) {
-    let nextResetAt: number | null = null;
-    let nextRestoresPercent: number | null = null;
-
-    for (const win of bucketWindows) {
-      const next = nextPoolReset(win, now);
-      if (next && next.at > now && (nextResetAt === null || next.at < nextResetAt)) {
-        nextResetAt = next.at;
-        nextRestoresPercent = win.members.length > 1 ? next.restoresPercent : null;
-      }
-    }
-
     const isUntouched = bucketWindows.every((win) => Math.round(win.remainingPercent) >= 100);
 
     groups.push({
       key: `${pool.driver}:${bucket}`,
       bucketTitle: bucket.length > 0 ? bucket : null,
-      nextResetAt,
-      nextRestoresPercent,
       isUntouched,
       windows: bucketWindows,
     });
@@ -311,7 +351,7 @@ function PoolMatrixBlock({
   const [collapsed, setCollapsed] = useState(false);
   const [expandedIdleKeys, setExpandedIdleKeys] = useState<ReadonlySet<string>>(() => new Set());
   const familyName = driverFamilyName(pool.driver);
-  const groups = groupPooledWindows(pool, now);
+  const groups = groupPooledWindows(pool);
   if (groups.length === 0) return null;
 
   const accountCount = pool.accounts.length;
@@ -319,18 +359,21 @@ function PoolMatrixBlock({
   const singleGroup = groups.length === 1 && groups[0]!.bucketTitle === null ? groups[0]! : null;
   const primaryWin = groups[0]?.windows[0];
   const primaryDisplayPct = primaryWin
-    ? usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed)
+    ? Math.round(usageLimitDisplayPercent(primaryWin.remainingPercent, showUsed))
     : null;
+  const unit = showUsed
+    ? gt({ context: "usage limit percent suffix" })`used`
+    : gt({ context: "usage limit percent suffix" })`left`;
 
-  const formatResetBadge = (at: number | null, restoresPct: number | null) => {
-    if (at === null || at <= now) return null;
-    const dur = formatDuration(at - now, m);
-    return restoresPct !== null && restoresPct > 0 ? `+${restoresPct}% · ${dur}` : dur;
+  // A group whose windows all reset together shows one countdown in its header; otherwise
+  // (Gemini's session and weekly windows, say) every row carries its own.
+  const sharedResetOf = (group: PooledBucketGroup): string | null | undefined => {
+    if (group !== singleGroup && group.bucketTitle === null) return undefined;
+    const badges = new Set(group.windows.flatMap((win) => poolResetBadge(win, now, m) ?? []));
+    if (badges.size > 1) return undefined;
+    return [...badges][0] ?? null;
   };
-
-  const headerReset = singleGroup
-    ? formatResetBadge(singleGroup.nextResetAt, singleGroup.nextRestoresPercent)
-    : null;
+  const headerReset = singleGroup ? (sharedResetOf(singleGroup) ?? null) : null;
 
   const toggleIdleGroup = (key: string) => {
     setExpandedIdleKeys((prev) => {
@@ -360,7 +403,11 @@ function PoolMatrixBlock({
             {familyName}
           </span>
           {isActive ? (
-            <span className="size-2 shrink-0 rounded-full bg-success" aria-hidden />
+            <span
+              role="img"
+              aria-label={gt`Used by this thread`}
+              className="size-2 shrink-0 rounded-full bg-success"
+            />
           ) : null}
           {accountCount > 1 ? (
             <span className="shrink-0 rounded-md bg-secondary/80 px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
@@ -377,6 +424,7 @@ function PoolMatrixBlock({
           {collapsed && primaryDisplayPct !== null ? (
             <span className="text-xs font-semibold text-muted-foreground tabular-nums">
               {`${primaryDisplayPct}%`}
+              <span className="ms-1 font-normal">{unit}</span>
             </span>
           ) : headerReset ? (
             <span className="text-xs text-muted-foreground tabular-nums">{`↻ ${headerReset}`}</span>
@@ -394,10 +442,8 @@ function PoolMatrixBlock({
       {!collapsed ? (
         <div className="flex flex-col gap-2">
           {groups.map((group) => {
-            const groupReset =
-              group.bucketTitle !== null
-                ? formatResetBadge(group.nextResetAt, group.nextRestoresPercent)
-                : null;
+            const sharedReset = sharedResetOf(group);
+            const groupReset = group.bucketTitle !== null ? (sharedReset ?? null) : null;
             const collapseIdle =
               group.isUntouched &&
               groups.length > 1 &&
@@ -420,7 +466,10 @@ function PoolMatrixBlock({
                     />
                     <span className="truncate font-medium">{group.bucketTitle}</span>
                   </span>
-                  <span className="shrink-0 font-semibold tabular-nums">{`${idlePct}%`}</span>
+                  <span className="shrink-0 font-semibold tabular-nums">
+                    {`${idlePct}%`}
+                    <span className="ms-1 font-normal">{unit}</span>
+                  </span>
                 </button>
               );
             }
@@ -456,13 +505,14 @@ function PoolMatrixBlock({
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+                <div className="flex flex-col">
                   {group.windows.map((win) => (
                     <PooledWindowRow
                       key={`${group.key}:${win.id}`}
                       label={splitBucketAndWindowLabel(win, gt).rowLabel}
                       window={win}
                       showUsed={showUsed}
+                      showReset={sharedReset === undefined}
                       now={now}
                     />
                   ))}
@@ -480,11 +530,14 @@ function PooledWindowRow({
   label,
   window,
   showUsed,
+  showReset,
   now,
 }: {
   readonly label: string;
   readonly window: LimitPoolWindow;
   readonly showUsed: boolean;
+  /** False when the group header already shows this window's reset countdown. */
+  readonly showReset: boolean;
   readonly now: number;
 }) {
   const gt = useGT();
@@ -524,6 +577,14 @@ function PooledWindowRow({
       : null,
     sourceLabels.length > 0 ? gt`From ${{ sources: sourceLabels.join(", ") }}` : null,
   ].filter((detail): detail is string => detail !== null);
+  const reading = limitReading({
+    left,
+    showUsed,
+    resetIn: reset?.duration ?? null,
+    resetBadge: poolResetBadge(window, now, m),
+    showReset,
+    gt,
+  });
 
   return (
     <UsageRow
@@ -531,11 +592,13 @@ function PooledWindowRow({
       fill={displayed}
       tone={limitTone(left, window.pace)}
       tick={
-        window.paceRemainingPercent === null
+        reading.exhausted || window.paceRemainingPercent === null
           ? null
           : usageLimitDisplayPercent(window.paceRemainingPercent, showUsed)
       }
-      value={`${displayed}%`}
+      value={reading.value}
+      unit={reading.unit}
+      meta={reading.meta}
       ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
       description={details}
       opensUsage
@@ -579,7 +642,7 @@ function HttpQuotaBlock({
   return (
     <div className={cn("flex flex-col gap-1", separated && "border-t border-border/55 pt-2.5")}>
       <span className="truncate px-2.5 text-sm font-semibold text-foreground">{label}</span>
-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+      <div className="flex flex-col">
         {windows.map((win) => (
           <HttpWindowRow
             key={win.id}
@@ -617,6 +680,8 @@ function HttpWindowRow({
   const timeLeft = paceRemainingPercent(window, now);
   const tone = limitTone(left, pace);
   const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+  const resetIn = window.resetsAt && resetsAt > now ? formatDuration(resetsAt - now, m) : null;
+  const reading = limitReading({ left, showUsed, resetIn, showReset: true, gt });
 
   const details = [
     pace && timeLeft !== null
@@ -632,8 +697,12 @@ function HttpWindowRow({
       label={label}
       fill={displayed}
       tone={tone}
-      tick={timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)}
-      value={`${displayed}%`}
+      tick={
+        reading.exhausted || timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed)
+      }
+      value={reading.value}
+      unit={reading.unit}
+      meta={reading.meta}
       ariaValue={showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`}
       description={details}
       opensUsage
@@ -722,7 +791,10 @@ export function ThreadDetailsContext({
   const m = useMessages();
   const locale = useLocale();
   const formattingLocale = useFormattingLocale();
-  const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
+  // "1m" reads as minutes in a panel full of countdowns, so millions print as "1M".
+  const formatTokens = (value: number | null) =>
+    formatContextWindowTokens(value, formattingLocale).replace(/m$/, "M");
+  const usedTokens = formatTokens(usage.usedTokens);
 
   const fallbackCachePct =
     usage.lastInputTokens != null &&
@@ -747,12 +819,7 @@ export function ThreadDetailsContext({
   const rawSpeed = stats?.tokensPerSecond ?? fallbackSpeed;
   const speed = rawSpeed !== null && rawSpeed > 0 ? Math.round(rawSpeed) : null;
 
-  const valueText =
-    maxTokens !== null
-      ? used !== null
-        ? `${used}% · ${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
-        : `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
-      : usedTokens;
+  const tokensText = maxTokens !== null ? `${usedTokens} / ${formatTokens(maxTokens)}` : usedTokens;
 
   return (
     <ThreadDetailsSection
@@ -761,14 +828,14 @@ export function ThreadDetailsContext({
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="grid grid-cols-[auto_minmax(2.5rem,1fr)_auto] gap-x-3 text-xs">
+      <div className="flex flex-col">
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
           tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
           tick={tick}
-          muted
-          value={valueText}
+          meta={used !== null ? tokensText : null}
+          value={used !== null ? `${used}%` : tokensText}
           ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
           tooltip={
             <>
@@ -793,10 +860,9 @@ export function ThreadDetailsContext({
 
         {cachePct !== null ? (
           <UsageRow
-            label={gt({ context: "prompt cache hit rate row label" })`Cache`}
+            label={gt({ context: "prompt cache hit rate row label" })`Cache hit`}
             fill={cachePct}
             tone={null}
-            muted
             value={`${cachePct}%`}
             tooltip={
               <span className="text-foreground">
@@ -824,37 +890,97 @@ export function ThreadDetailsContext({
   );
 }
 
-/** One label, gauge bar, and value row; hovering opens the details tooltip. */
+function toneTextClass(tone: UsageTone): string | null {
+  return tone === "error"
+    ? "text-error-foreground"
+    : tone === "warning"
+      ? "text-warning-foreground"
+      : null;
+}
+
+/** Full-width gauge; healthy fills stay quiet so only warnings draw the eye. */
+function UsageGauge({
+  fill,
+  tone,
+  tick,
+}: {
+  readonly fill: number;
+  readonly tone: UsageTone;
+  readonly tick: number | null;
+}) {
+  const drained = fill <= 0 && tone === "error";
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "relative block h-1.5 w-full rounded-full",
+        drained ? "bg-error/25" : "bg-muted-foreground/20 dark:bg-white/15",
+      )}
+    >
+      {fill > 0 ? (
+        <span
+          className={cn(
+            "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
+            tone === "error" ? "bg-error" : tone === "warning" ? "bg-warning" : "bg-foreground/45",
+          )}
+          style={{ width: `max(${Math.min(100, fill)}%, 4px)` }}
+        />
+      ) : null}
+      {tick !== null ? (
+        <span
+          className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/80"
+          style={{ left: `clamp(0.75px, ${tick}%, calc(100% - 0.75px))` }}
+        />
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * One meter: label and value on the top line, a full-width gauge (or a custom `meter`) below,
+ * so every section of the card shares the same bar start and end. Hovering opens the tooltip.
+ */
 export function UsageRow({
   label,
+  hint = null,
   fill,
   tone,
   tick = null,
   value,
+  unit = null,
+  meta = null,
+  meter,
   ariaValue = value,
   description = [],
   tooltip,
-  muted = false,
   opensUsage = false,
 }: {
   readonly label: string;
+  /** Quiet qualifier after the label, e.g. "10 cores". */
+  readonly hint?: string | null;
   readonly fill: number | null;
   readonly tone: UsageTone;
   readonly tick?: number | null;
   readonly value: string;
+  /** Word after the value that says what it measures, e.g. "left". */
+  readonly unit?: string | null;
+  /** Secondary reading before the value, e.g. a reset countdown or "25 GB free". */
+  readonly meta?: string | null;
+  /** Replaces the gauge, e.g. with a CPU trend line. */
+  readonly meter?: ReactNode;
   readonly ariaValue?: string;
   readonly description?: readonly string[];
   readonly tooltip: ReactNode;
-  readonly muted?: boolean;
   readonly opensUsage?: boolean;
 }) {
   const gt = useGT();
   const descriptionId = useId();
+  const toneText = toneTextClass(tone);
   const rowProps = {
     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
     "aria-describedby": description.length > 0 ? descriptionId : undefined,
     className: cn(
-      "col-span-3 grid h-7 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+      "flex min-h-7 flex-col justify-center gap-1 rounded-lg px-2.5 py-1 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
       opensUsage
         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
         : "cursor-default",
@@ -867,50 +993,29 @@ export function UsageRow({
           opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
         }
       >
-        <span className="max-w-32 truncate text-xs text-muted-foreground group-hover:text-foreground">
-          {label}
-        </span>
-        {fill !== null ? (
-          <span className="relative h-1.5 rounded-full bg-muted-foreground/20 dark:bg-white/15">
-            {fill > 0 ? (
-              <span
-                className={cn(
-                  "absolute inset-y-0 left-0 rounded-full transition-[width] duration-200",
-                  tone === "error"
-                    ? "bg-error"
-                    : tone === "warning"
-                      ? "bg-warning"
-                      : muted
-                        ? "bg-foreground/85"
-                        : "bg-foreground/90",
-                )}
-                style={{ width: `max(${fill}%, 4px)` }}
-              />
-            ) : null}
-            {tick !== null ? (
-              <span
-                aria-hidden
-                className="absolute -top-[3px] h-3 w-[1.5px] -translate-x-1/2 rounded-full bg-foreground/85"
-                style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
-              />
-            ) : null}
+        <span className="flex min-w-0 items-baseline justify-between gap-3 text-xs leading-4">
+          <span className="min-w-0 truncate text-muted-foreground group-hover:text-foreground">
+            {label}
+            {hint ? <span className="text-muted-foreground/70">{` · ${hint}`}</span> : null}
           </span>
-        ) : null}
-        <span
-          className={cn(
-            "text-end text-xs font-semibold whitespace-nowrap tabular-nums",
-            fill === null && "col-span-2",
-            tone === "error"
-              ? "text-error-foreground"
-              : tone === "warning"
-                ? "text-warning-foreground"
-                : fill === null
-                  ? "text-foreground/85"
-                  : "text-foreground/90",
-          )}
-        >
-          {value}
+          <span className="flex shrink-0 items-baseline gap-2 whitespace-nowrap tabular-nums">
+            {meta ? <span className="text-muted-foreground">{meta}</span> : null}
+            <span className={cn("font-semibold", toneText ?? "text-foreground")}>
+              {value}
+              {unit ? (
+                <span
+                  className={cn(
+                    "ms-1 font-normal",
+                    toneText ? "opacity-75" : "text-muted-foreground",
+                  )}
+                >
+                  {unit}
+                </span>
+              ) : null}
+            </span>
+          </span>
         </span>
+        {meter ?? (fill !== null ? <UsageGauge fill={fill} tone={tone} tick={tick} /> : null)}
         {description.length > 0 ? (
           <span id={descriptionId} hidden>
             {description.join(". ")}
