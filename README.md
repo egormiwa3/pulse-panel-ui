@@ -4,15 +4,12 @@
 
 ![Pulse Panel UI Preview](./docs/preview.png)
 
-A lightweight, web-only right-panel mod that pins **Session & Weekly usage limits**, **multi-provider switcher pills**, **reset timers**, and **live host telemetry (`CPU`, `Memory`, `Disk`)** directly to the top of the right-hand thread details card—while keeping the rest of the stock interface untouched.
+A zero-chip, high-density telemetry HUD pinned directly beneath the machine header in the right-hand thread details card:
 
-## What Changes
-
-- **Pinned to Top & Enabled by Default:** `Usage limits`, `Context window`, and `Machine load` appear immediately right beneath the workspace machine header in the right-hand panel (and remain draggable / toggleable via right-click).
-- **Multi-Provider Switcher Pills & Auto-Fallback:** Quickly flip between `Claude`, `Codex`, `AGY`, and other configured providers right inside the card. When chatting in a harness that exposes no OAuth windows of its own, the card automatically falls back to your active signed-in provider quotas instead of disappearing.
-- **Consumed (`% used`) Bars with Pacing Tick (`|`):** All gauges (`Session`, `Weekly`, `Context`, `CPU`, `Memory`, `Disk`) fill consistently from `0%` to `100%` consumed, with a vertical pacing tick showing how far the quota window has elapsed and a compact `%` / `←%` mode toggle.
-- **Inline Reset Timers:** Displays upcoming `Session` and `Weekly` reset countdowns right below the bars.
-- **Zero Daemons or Backend Edits:** Reads live data directly from the stock desktop server (`@t3tools/shared/usageLimits` and `HostResourcesSnapshot`). Only 3 files in `apps/web/src/components/chat/` are touched.
+- **All-Providers Quota Matrix (No Chips):** Every active signed-in and `CLIProxyAPI` hub account is deduplicated, grouped by provider family (`Antigravity`, `Claude`, `Codex`, etc.), and displayed simultaneously with paired **`5h` / `7d`** micro-gauges, elapsed-window pacing ticks (`|`), multi-account fleet summary (`×2 · 43%`), and live reset countdowns (`↻ 3h 23m`).
+- **Smart Bucket Splitting:** Multi-bucket quotas such as `Antigravity` (`Gemini` vs `Claude / GPT`) split into clean sub-rows without label truncation.
+- **Session & Context Telemetry:** Displays context `%` + token budget (`22% · 216k / 1m`), auto-compaction tick, prompt **Cache Hit `%`**, throughput (**`tok/s`**), output/reasoning token counts, tool calls, and turn cost when reported.
+- **Live System HUD & CPU Sparkline:** Streams real-time **CPU** (with a rolling 24-sample inline SVG sparkline & core count), **Memory**, and **Disk** gauges with smart warning/critical thresholds, remaining free disk space alerts, and heaviest active agent processes—using the stock server's built-in `HostResourcesSnapshot` RPC (zero external daemons).
 
 ## Quick Build & Load (macOS)
 
@@ -42,7 +39,6 @@ Apply Pulse Panel UI to my checkout of github.com/pingdotgg/t3code on a branch f
 ```
 
 - **Tested base tag:** `v0.1.16-nightly.20261211.6042`
-- **Patch SHA-256:** `0ec70e3b86fb00b26dfa25b285689afdfdb632ab3a73e53508c413679db9d965`
 
 ## License
 
